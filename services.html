@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Services — LeejinBotics</title>
+  <link rel="stylesheet" href="css/style.css" />
+  <style>
+    /* Hero Section */
+    .hero {
+      background: #e9f2ff;
+      padding: 40px 20px;
+      border-radius: 12px;
+      text-align: center;
+      margin-bottom: 30px;
+      box-shadow: 0 5px 15px rgba(0,0,0,0.05);
+    }
+    .hero h1 { font-size: 2.2rem; color: #0d6efd; margin-bottom: 15px; }
+    .hero p { font-size: 1rem; color: #333; line-height: 1.6; }
+    .hero .muted { color: #666; font-size: 0.9rem; }
+
+    /* Services Grid */
+    .services-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 20px;
+      margin-bottom: 40px;
+      justify-content: space-between;
+    }
+    .service-card {
+      flex: 1 1 250px;
+      background: #fff;
+      border-radius: 12px;
+      padding: 20px;
+      box-shadow: 0 5px 15px rgba(0,0,0,0.05);
+      transition: transform 0.3s, box-shadow 0.3s;
+      text-align: center;
+    }
+    .service-card:hover {
+      transform: translateY(-5px);
+      box-shadow: 0 8px 25px rgba(0,0,0,0.15);
+    }
+    .service-card h3 { color: #0d6efd; margin-bottom: 10px; }
+    .service-card p { font-size: 0.95rem; color: #333; line-height: 1.5; }
+
+    /* Media Section */
+    .media-section {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 20px;
+      margin-bottom: 30px;
+      justify-content: center;
+    }
+    .media-card {
+      flex: 1 1 300px;
+      background: #fff;
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: 0 5px 15px rgba(0,0,0,0.05);
+      text-align: center;
+      transition: transform 0.3s, box-shadow 0.3s;
+    }
+    .media-card:hover {
+      transform: translateY(-5px);
+      box-shadow: 0 8px 25px rgba(0,0,0,0.15);
+    }
+    .media-card img,
+    .media-card video {
+      width: 100%;
+      height: 200px;
+      object-fit: cover;
+      display: block;
+    }
+    .media-card h4 {
+      padding: 10px;
+      color: #0d6efd;
+      font-size: 1rem;
+    }
+
+    /* Responsive */
+    @media (max-width: 860px) {
+      .services-grid, .media-section {
+        flex-direction: column;
+        align-items: center;
+      }
+      .service-card, .media-card {
+        width: 100%;
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <div class="pepsi-ribbon"></div>
+
+  <div class="layout">
+    <aside class="nav">
+      <h2>Navigation</h2>
+      <a href="index.html">🏠 Dashboard</a>
+      <a href="about.html">ℹ️ About Us</a>
+      <a href="services.html" class="active">🛠 Services</a>
+      <a href="contact.html">📩 Contact</a>
+    </aside>
+
+    <main class="main">
+      <!-- Hero Section -->
+      <section class="hero">
+        <h1>Our Services</h1>
+        <p>LeejinBotics provides professional IoT and embedded systems tailored to your needs. Explore our services below, including hardware integration, live dashboards, smart monitoring, embedded system and robotics training, coding with several languages.</p>
+        <p class="muted">We combine innovation, reliability, and user-focused design.</p>
+      </section>
+
+      <!-- Services Cards -->
+      <section class="services-grid">
+        <div class="service-card">
+          <h3>Custom Firmware & Hardware</h3>
+          <p>Design and develop custom ESP32 series, Arduino series, PIC Microcontroller Series and Raspberry Pi firmware, integrated with your hardware for full automation.</p>
+        </div>
+        <div class="service-card">
+          <h3>Realtime Dashboards & Alerts</h3>
+          <p>Monitoring and controlling devices, events, and machine operations through real-time database web dashboards and smart alerting systems.</p>
+        </div>
+        <div class="service-card">
+          <h3>Sensor Fusion & Edge ML</h3>
+          <p>Combine multiple sensors with edge AI for predictive insights and smart decision-making.</p>
+        </div>
+        <div class="service-card">
+          <h3>STEM & Robotics Training</h3>
+          <p>Training students, corps members, IT interns, and teachers across primary, secondary, and tertiary levels to become innovators in analog and digital electronics, stem robotics and embedded systems.</p>
+        </div>
+        <div class="service-card">
+          <h3>Smart Home & Office Automation</h3>
+          <p>Implementing CCTV, smart doorbells, remote display boards, human monitoring, and fluid level monitoring systems.</p>
+        </div>
+        <div class="service-card">
+          <h3>Project Support</h3>
+          <p>Assist students and researchers in final-year, MSc, and PhD projects, including design, implementation, and professional write-ups.</p>
+        </div>
+      </section>
+
+      <!-- Media Section: Showcase Images/Videos -->
+      <section class="media-section">
+        <div class="media-card">
+          <img src="IMG_20240806_150417_760.jpg" alt="Smart Doorbell Project">
+          <h4>Fuel Monitoring System</h4>
+        </div>
+        <div class="media-card">
+          <video controls muted loop>
+            <source src="P10.mp4" type="video/mp4">
+            Your browser does not support the video tag.
+          </video>
+          <h4>Remote Control Digital Display Board</h4>
+        </div>
+        <div class="media-card">
+          <img src="telemetry.jpeg" alt="Building Telemetry">
+          <h4>Building Telemetry Project</h4>
+        </div>
+         <div class="media-card">
+          <img src="GSM.jpg" alt="Building Telemetry">
+          <h4>GSM Self Training Station</h4>
+        </div>
+        <div class="media-card">
+          <img src="Non-Contact Tank Liquid Level Sensors Monitoring.jpg" alt="STEM Robotics Training">
+          <h4>Non-Contact Tank Liquid Level Monitoring</h4>
+        </div>
+        <div class="media-card">
+          <video controls>
+            <source src="STEM.mp4" type="video/mp4">
+            Your browser does not support the video tag.
+          </video>
+          <h4>STEM Robotics Training</h4>
+        </div>
+        <div class="media-card">
+          <video controls>
+            <source src="DPF.mp4" type="video/mp4">
+            Your browser does not support the video tag.
+          </video>
+          <h4>Programmable Photo Frame</h4>
+        </div>
+        <div class="media-card">
+          <img src="smart_home.jpg" alt="Smart Home Project">
+          <h4>Smart Home Automation</h4>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

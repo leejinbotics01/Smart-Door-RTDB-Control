@@ -1,0 +1,134 @@
+<!-- 🌍 HTML5 doctype declaration -->
+<!DOCTYPE html>
+
+<!-- Root element of the page, language set to English -->
+<html lang="en">
+<head> <!-- Parent for meta info, title, CSS -->
+
+  <!-- Character encoding -->
+  <meta charset="utf-8" />
+
+  <!-- Viewport meta ensures page scales on mobile devices -->
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+
+  <!-- Page title shown in browser tab -->
+  <title>Contact — ESP32 Doorbell</title>
+
+  <!-- External CSS file -->
+  <link rel="stylesheet" href="css/style.css" />
+
+  <!-- Leaflet map CSS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+
+  <!-- Inline CSS for the map element -->
+  <style>
+    /* Map container styling */
+    #map {
+      width: 100%; /* full width */
+      height: 300px; /* fixed height */
+      border-radius: 8px; /* rounded corners */
+    }
+  </style>
+</head>
+
+<body> <!-- Visible content starts -->
+
+  <!-- Decorative ribbon at the top -->
+  <div class="pepsi-ribbon"></div>
+
+  <!-- Layout wrapper containing nav + main content -->
+  <div class="layout">
+
+    <!-- Sidebar navigation -->
+    <aside class="nav"> <!-- Parent for links -->
+      <h2>Navigation</h2>
+      <!-- Child links -->
+      <a href="index.html">🏠 Dashboard</a>
+      <a href="about.html">ℹ️ About Us</a>
+      <a href="services.html">🛠 Services</a>
+      <a href="contact.html" class="active">📩 Contact</a>
+    </aside>
+
+    <!-- Main content area -->
+    <main class="main">
+
+      <!-- Contact information cards -->
+      <section class="contact-info"> <!-- Parent section -->
+        <!-- Email card -->
+        <div class="contact-card">
+          <h3>Email</h3>
+          <p>Email: 
+            <a href="mailto:info.leejinbotics.tech@gmail.com">
+              info.leejinbotics.tech@gmail.com
+            </a>
+          </p>
+        </div>
+        <!-- Phone card -->
+        <div class="contact-card">
+          <h3>Phone</h3>
+          <p>
+            <a href="tel:+2348146874690">+234 814 687 4690</a>
+          </p>
+        </div>
+      </section>
+
+      <!-- Contact form section -->
+      <section class="contact-form">
+        <h2>Send Us a Message</h2>
+        <form id="contactForm"> <!-- Parent form -->
+          <!-- Child inputs -->
+          <input type="text" placeholder="Your Name" required>
+          <input type="email" placeholder="Your Email" required>
+          <textarea placeholder="Your Message" required></textarea>
+          <button type="submit">Send</button>
+        </form>
+      </section>
+
+      <!-- Map section -->
+      <section class="contact-map">
+        <h2>📍 Our Location</h2>
+        <!-- Map container -->
+        <div id="map"></div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- Leaflet JS library -->
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+  <script>
+    // 🔹 Initialize Leaflet map
+    const map = L.map('map').setView([6.5244, 3.3792], 12); // Lagos center coordinates
+
+    // 🔹 Add OpenStreetMap tiles (map graphics)
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '© OpenStreetMap contributors'
+    }).addTo(map);
+
+    // 🔹 Geolocation: attempt to get user's location
+    if (navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          // Extract coordinates
+          const lat = pos.coords.latitude;
+          const lon = pos.coords.longitude;
+
+          // Move map to user location with zoom level 15
+          map.setView([lat, lon], 15);
+
+          // Add a marker at user location
+          L.marker([lat, lon])
+            .addTo(map)
+            .bindPopup("📍 You are here") // Show popup
+            .openPopup();
+        },
+        (err) => {
+          console.warn("Geolocation failed:", err.message); // Error handling
+        }
+      );
+    } else {
+      alert("Geolocation is not supported by this browser.");
+    }
+  </script>
+</body>
+</html>

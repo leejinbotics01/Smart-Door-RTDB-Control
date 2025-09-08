@@ -1,0 +1,2447 @@
+// // ////=================================================================================================================================================================================================================================
+// // /******************************************************************************************
+// //  * Project: ESP32 Smart Doorbell with Firebase Logging, OLED Display, and DFPlayer Mini
+// //  * Author: Leejin Woland / Arojinle Oyindamola
+// //  *
+// //  * LEARNING VIEW (Read-Me-in-the-Code):
+// //  *   Think of this device like a small security guard:
+// //  *   - PIR + IR = two eyes watching the door. If any eye sees motion, we say "motion detected".
+// //  *   - A tiny billboard (OLED) shows the last few events for a passerby to read.
+// //  *   - A speaker (DFPlayer) talks when things happen (tracks).
+// //  *   - A diary/queue stores events locally if internet/cloud is down — later we "push" them to Firebase.
+// //  *   - We avoid long "sleep" (delay) inside the main loop, so the guard never misses new events.
+// //  *
+// //  * Purpose:
+// //  *   - Monitor PIR and IR proximity (button simulates E18-D80)
+// //  *   - Log events to Firebase Realtime Database
+// //  *   - Display events on OLED (SH1106)
+// //  *   - Play audio tracks using DFPlayer Mini
+// //  *   - Ensure non-blocking, stable ESP32 operation
+// //  *
+// //  * Notes & Terms (Explained simply where first used):
+// //  *   - Non-blocking: we prefer millis() timers over long delay() so the CPU stays responsive.
+// //  *   - Queue: a first-in-first-out line; we line up events to send to Firebase.
+// //  *   - Logging: writing down what happened with time, so we can review later.
+// //  *   - Push to cloud: sending our event note to Firebase (the internet notebook).
+// //  *   - Blocking: anything that stops the CPU from reacting to new things for “too long”.
+// //  *   - char[] vs String: char[] is like fixed-size paper; safer for memory on microcontrollers.
+// //  *                      String is flexible, but can fragment memory over time if abused.
+// //  *   - JSON: a structured text format like { "key": "value" }; the cloud understands this language.
+// //  ******************************************************************************************/
+
+// #include <WiFi.h>                       // WiFi lets us talk to the internet (the road to the cloud)
+// #include <Firebase_ESP_Client.h>        // Firebase library (the internet notebook helper)
+// #include "addons/TokenHelper.h"         // Helper for authentication debug
+// #include "addons/RTDBHelper.h"          // Helper for Realtime Database debug
+
+// #include <Wire.h>                       // I2C wires for OLED
+// #include <U8g2lib.h>                    // OLED display driver
+// #include <DFRobotDFPlayerMini.h>        // Speaker/MP3 player
+
+// // ------------------------- HARDWARE SERIAL FOR DFPLAYER -------------------------
+// // We create a dedicated UART (serial road) for DFPlayer to avoid traffic jam with USB serial.
+// HardwareSerial mySerial(2); // UART2: RX=16, TX=17
+// DFRobotDFPlayerMini myDFPlayer; // The talking speaker
+
+// // ------------------------- OLED DISPLAY -------------------------
+// // This says: "We have an SH1106, 128x64 pixels, hardware I2C."
+// U8G2_SH1106_128X64_NONAME_F_HW_I2C display(U8G2_R0, U8X8_PIN_NONE); // Hardware I2C
+
+// // ------------------------- WIFI & FIREBASE -------------------------
+// // Home WiFi (replace with real values)
+// static const char* WIFI_SSID = "testwifi";
+// static const char* WIFI_PASS = "00000YCT";
+
+// // Firebase project keys (API_KEY is okay to be in firmware for test-mode)
+// #define API_KEY      "AIzaSyCjtLwMkP0uh9Vsw454W9aO5CejbzA87yg"
+
+// // ❗ Old (subtle bug in many setups): Firebase RTDB URL must include "https://"
+// // #define DATABASE_URL "doorbell-test-6e9a5-default-rtdb.firebaseio.com"
+// // ✅ FIX: include the https:// prefix so library parses correctly
+// #define DATABASE_URL "doorbell-test-6e9a5-default-rtdb.firebaseio.com"
+
+// #define TZ_OFFSET_SECONDS 3600   // Adjust timezone (e.g., +01:00 = 3600 seconds)
+
+// // Firebase objects: fbdo (data object), auth (who am I), config (where/how to connect)
+// FirebaseData fbdo;
+// FirebaseAuth auth;
+// FirebaseConfig config;
+
+// // ------------------------- PINS -------------------------
+// // IR_BUTTON simulates E18-D80 proximity sensor (LOW = pressed/near)
+// #define IR_BUTTON_PIN 15
+// #define PIR_PIN       4
+// #define LED_PIN       2   // On-board LED
+
+// // ------------------------- TIMING CONSTANTS -------------------------
+// // Small time helpers measured in milliseconds (ms)
+// #define DEBOUNCE_MS 40UL           // Helps filter bouncy buttons (like noisy kids pressing too fast)
+// #define MOTION_GUARD_MS 500UL      // Minimum gap between motion on/off reports to avoid chatter
+// #define COMMAND_POLL_MS 500UL      // How often we check Firebase for LED commands
+// #define WIFI_RETRY_DELAY_MS 500UL  // WiFi connect dots speed
+// #define HEARTBEAT_MS 5000UL        // We say "I'm alive!" every 5s
+
+// // ------------------------- QUEUE & OLED -------------------------
+// // We keep a small local diary of events (up to 20) while offline.
+// #define QUEUE_CAPACITY 20
+// #define OLED_LOG_LINES 5
+
+// // Each event is small and friendly: who (sensor), what (event), when (timeStr)
+// struct EventItem {
+//   char sensor[16];   // e.g., "motion"
+//   char event[16];    // e.g., "detected"/"ended"
+//   char timeStr[20];  // "YYYY-MM-DD HH:MM:SS" (19 chars + '\0')
+//   bool occupied;     // is this slot used?
+// };
+// EventItem queueBuf[QUEUE_CAPACITY];
+// int queueHead = 0; // where we write next
+// int queueTail = 0; // where we read next
+
+// // OLED ring buffer log (rolling mini history)
+// char oledLog[OLED_LOG_LINES][32];
+// int oledLogIndex = 0;
+
+// // ------------------------- STATE -------------------------
+// // lastMotionState says whether we currently think motion exists (combined PIR + IR)
+// bool lastMotionState = LOW;
+// unsigned long lastMotionEventMs = 0; // last time we reported a motion change
+// unsigned long lastCmdPollMs = 0;     // last time we checked cloud commands
+// unsigned long lastHeartbeatMs = 0;   // last heartbeat tick
+
+// // ------------------------- FUNCTION DECLARATIONS -------------------------
+// int queueCount();
+// bool queuePush(const char* sensor, const char* event, const char* timeStr);
+// bool queuePop(EventItem& out);
+// void updateOLED();
+// void connectWiFiBlocking();
+// void initNTP();
+// void initFirebase();
+// void handleSensors();
+// void pollLedCommand();
+// void sendHeartbeatIfDue();
+// void serviceOfflineQueue();
+// String nowTimestamp();
+// int64_t nowEpochMs();
+
+// // ------------------------- SETUP -------------------------
+// // This is like waking up the house: wiring lights, setting clocks, greeting everyone.
+// void setup() {
+//   Serial.begin(115200); // Big pipe to our PC for debugging (teacher’s microphone)
+
+//   // Initialize pins
+//   pinMode(IR_BUTTON_PIN, INPUT_PULLUP); // Button released = HIGH, pressed/near = LOW
+//   pinMode(PIR_PIN, INPUT);              // PIR gives HIGH when motion
+//   pinMode(LED_PIN, OUTPUT);
+//   digitalWrite(LED_PIN, HIGH);          // Turn LED ON at boot to show life
+
+//   // Initialize OLED (our tiny billboard)
+//   Wire.begin(21,22); // SDA=21, SCL=22 — the two I2C wires
+//   display.begin();
+//   display.setFont(u8g2_font_6x12_tf);
+//   display.clearBuffer();
+//   display.drawStr(0,12,"Booting...");
+//   display.sendBuffer();
+
+//   // -------------------- DFPLAYER (Speaker) --------------------
+//   // We give DFPlayer its own serial road, and try to greet it.
+//   mySerial.begin(9600, SERIAL_8N1, 16,17); // UART2 (RX=16, TX=17)
+//   if(!myDFPlayer.begin(mySerial,true,true)){ // (serial, isACK, doReset)
+//     Serial.println("❌ DFPlayer init failed!");
+//     display.drawStr(0,24,"Audio fail!");
+//     display.sendBuffer();
+//     while(true); // Blocking here is acceptable: without audio, this project’s core feature is compromised.
+//   }
+//   delay(500);              // Short wait so DFPlayer is ready (OK here once at boot)
+//   myDFPlayer.volume(30);   // Loud enough for alerts (0~30)
+//   myDFPlayer.stop();       // Make sure we start silent
+//   Serial.println("✅ DFPlayer ready");
+
+//   // -------------------- WIFI --------------------
+//   connectWiFiBlocking(); // Try to get the road to the cloud
+
+//   // -------------------- NTP (Clock) --------------------
+//   initNTP(); // Ask time servers for correct time (so logs have nice timestamps)
+
+//   // -------------------- Firebase (Cloud notebook) --------------------
+//   initFirebase(); // Prepare to write/read to Realtime Database
+
+//   Serial.println("✅ System ready");
+//   updateOLED(); // Show initial status on billboard
+// }
+
+// // ------------------------- LOOP -------------------------
+// // This is the parent continuously checking: “Any motion? Any cloud commands?
+// // Time to say heartbeat? Anything to upload from our diary?”
+// void loop() {
+//   handleSensors(); // Unified PIR + IR “two eyes, one decision”
+
+//   // Poll Firebase LED commands at intervals (non-blocking pattern using millis)
+//   if(millis()-lastCmdPollMs >= COMMAND_POLL_MS){
+//     pollLedCommand();
+//     lastCmdPollMs = millis();
+//   }
+
+//   sendHeartbeatIfDue();  // “I’m alive” tick to the cloud
+//   serviceOfflineQueue(); // If WiFi/cloud is up, push one queued event per loop pass
+
+//   yield(); // Friendly to watchdog: lets the system breathe if loop is heavy
+// }
+
+// // ------------------------- SENSOR HANDLER (PIR + IR) -------------------------
+// // Goal: Combine IR button and PIR into a single “motion” concept.
+// // If any sensor says “active”, motion = HIGH; else motion = LOW.
+// // Debounce only the button (IR) so noisy presses won’t cause flickers.
+// void handleSensors(){
+//   static unsigned long lastDebounceTimeIR=0; // when we last saw the IR change
+//   static bool stableIRState=HIGH;            // the debounced IR state
+//   static bool lastReportedIRState=HIGH;      // stored for completeness (not strictly needed)
+
+//   bool irReading = digitalRead(IR_BUTTON_PIN); // IR proximity simulated by button
+//   bool pirReading = digitalRead(PIR_PIN);      // PIR motion sensor
+//   // If button is pressed (LOW) OR PIR sees motion (HIGH) ⇒ motion = HIGH
+//   bool combinedState = (irReading==LOW || pirReading==HIGH) ? HIGH : LOW;
+
+//   unsigned long now=millis();
+
+//   // Debounce IR/button:  //MOTION
+//   // If raw reading changed, mark the time; only accept after DEBOUNCE_MS of stability.
+//   if(irReading != stableIRState){
+//     lastDebounceTimeIR=now;
+//     stableIRState=irReading;
+//   }
+//   if(now - lastDebounceTimeIR < DEBOUNCE_MS) return; // still bouncing? wait.
+
+//   // Motion detected (LOW -> HIGH transition)
+//   if(lastMotionState==LOW && combinedState==HIGH){
+//     if(now - lastMotionEventMs > MOTION_GUARD_MS){ // chatter guard window
+//       Serial.println("▶ Motion detected → Track 2");
+//       myDFPlayer.stop(); delay(50); myDFPlayer.play(2); // small gap helps DFPlayer accept new cmd
+//       digitalWrite(LED_PIN,HIGH); // Visual feedback
+
+//       // Build a safe timestamp string:
+//       char t[20]; // 19 + '\0'
+//       // ORIGINAL:
+//       // char t[20]; strcpy(t, nowTimestamp().c_str());
+//       // ✅ FIX: safer copy with length cap to avoid buffer overflow if format ever changes
+//       strncpy(t, nowTimestamp().c_str(), sizeof(t)-1);
+//       t[sizeof(t)-1] = '\0';
+
+//       queuePush("motion","detected",t); // Push to local queue (also prints to OLED)
+
+//       lastMotionEventMs=now;
+//     }
+//   }
+
+//   // Motion ended (HIGH -> LOW transition)
+//   if(lastMotionState==HIGH && combinedState==LOW){
+//     if(now - lastMotionEventMs > MOTION_GUARD_MS){
+//       Serial.println("◼ Motion ended");
+//       digitalWrite(LED_PIN,LOW);
+
+//       char t[20];
+//       // ORIGINAL:
+//       // char t[20]; strcpy(t, nowTimestamp().c_str());
+//       // ✅ FIX: same safe copy
+//       strncpy(t, nowTimestamp().c_str(), sizeof(t)-1);
+//       t[sizeof(t)-1] = '\0';
+
+//       queuePush("motion","ended",t);
+
+//       lastMotionEventMs=now;
+//     }
+//   }
+
+//   lastMotionState=combinedState;       // remember current motion state
+//   lastReportedIRState=stableIRState;   // kept for completeness / debugging
+// }
+
+// /* -------------------------------------------------------------------
+//    LED COMMAND HANDLER
+//    Reads cloud command at /commands/led, then plays track and sets LED.
+//    Terms:
+//      - Poll: we ask politely every few ms if there’s a new message.
+//      - Idempotent-ish: if command didn’t change, we do nothing.
+// ------------------------------------------------------------------- */
+// void pollLedCommand(){
+//   static String lastCmd=""; // last command we applied; stops repeating actions
+
+//   // If we fail to read (no internet or path missing), we just return silently.
+//   if(!Firebase.RTDB.getString(&fbdo,"/commands/led")) return;
+
+//   String cmd=fbdo.stringData();
+//   if(cmd==lastCmd) return; // nothing new, avoid replaying tracks
+//   lastCmd=cmd;
+
+//   if(cmd=="ON"){
+//     digitalWrite(LED_PIN,HIGH);
+//     Serial.println("▶ LED ON → Track 3");
+//     myDFPlayer.stop(); delay(50); myDFPlayer.play(3);
+//   } else if(cmd=="OFF"){
+//     digitalWrite(LED_PIN,LOW);
+//     Serial.println("▶ LED OFF → Track 4");
+//     myDFPlayer.stop(); delay(50); myDFPlayer.play(4);
+//   }
+// }
+
+// /* -------------------------------------------------------------------
+//    QUEUE FUNCTIONS (Local diary)
+//    WHY A QUEUE?
+//      Imagine the internet road is closed. We don’t throw events away.
+//      We line them up (queue) and, once the road opens, we push events to Firebase.
+// ------------------------------------------------------------------- */
+// int queueCount(){
+//   int cnt=0;
+//   for(int i=0;i<QUEUE_CAPACITY;i++) if(queueBuf[i].occupied) cnt++;
+//   return cnt;
+// }
+
+// bool queuePush(const char* sensor,const char* event,const char* timeStr){
+//   // If head is about to overwrite, advance tail (drop oldest) to keep ring buffer consistent.
+//   if(queueBuf[queueHead].occupied){
+//     queueTail=(queueTail+1)%QUEUE_CAPACITY;
+//   }
+//   // ORIGINAL:
+//   // strncpy(queueBuf[queueHead].sensor,sensor,15);
+//   // strncpy(queueBuf[queueHead].event,event,15);
+//   // strncpy(queueBuf[queueHead].timeStr,timeStr,19);
+//   // ✅ FIX: ensure null-termination in case incoming text is too long
+//   strncpy(queueBuf[queueHead].sensor, sensor, sizeof(queueBuf[queueHead].sensor)-1);
+//   queueBuf[queueHead].sensor[sizeof(queueBuf[queueHead].sensor)-1] = '\0';
+//   strncpy(queueBuf[queueHead].event,  event,  sizeof(queueBuf[queueHead].event)-1);
+//   queueBuf[queueHead].event[sizeof(queueBuf[queueHead].event)-1] = '\0';
+//   strncpy(queueBuf[queueHead].timeStr,timeStr,sizeof(queueBuf[queueHead].timeStr)-1);
+//   queueBuf[queueHead].timeStr[sizeof(queueBuf[queueHead].timeStr)-1] = '\0';
+
+//   queueBuf[queueHead].occupied=true;
+//   queueHead=(queueHead+1)%QUEUE_CAPACITY;
+
+//   // Prepare a human-friendly line for OLED like "HH:MM:SS motion:detected"
+//   // ORIGINAL (assumed timeStr is "YYYY-MM-DD HH:MM:SS", uses timeStr+11):
+//   // snprintf(oledLog[oledLogIndex],32,"%s %s:%s",timeStr+11,sensor,event);
+//   // ⚠ If timeStr ever becomes "unknown", timeStr+11 points into nonsense.
+//   // ✅ FIX: check format length defensively
+//   if(strlen(timeStr) >= 19){
+//     snprintf(oledLog[oledLogIndex], sizeof(oledLog[oledLogIndex]), "%.*s %s:%s", 8, timeStr+11, sensor, event);
+//   } else {
+//     snprintf(oledLog[oledLogIndex], sizeof(oledLog[oledLogIndex]), "%s %s:%s", timeStr, sensor, event);
+//   }
+
+//   oledLogIndex=(oledLogIndex+1)%OLED_LOG_LINES;
+//   updateOLED();
+//   return true;
+// }
+
+// bool queuePop(EventItem& out){
+//   if(!queueBuf[queueTail].occupied) return false; // nothing to read
+//   out=queueBuf[queueTail];                        // copy out
+//   queueBuf[queueTail].occupied=false;            // free slot
+//   queueTail=(queueTail+1)%QUEUE_CAPACITY;        // move tail forward
+//   return true;
+// }
+
+// // ------------------------- WIFI -------------------------
+// // This is the “blocking” part we accept at startup: we try to connect with a timeout.
+// // In production, you could make this non-blocking, but for learners it’s simpler to see this pattern once.
+// void connectWiFiBlocking(){
+//   if(WiFi.status()==WL_CONNECTED) return;
+//   WiFi.mode(WIFI_STA);
+//   WiFi.setSleep(false);                 // keep WiFi awake for realtime behavior
+//   WiFi.begin(WIFI_SSID,WIFI_PASS);
+//   Serial.print("Connecting to Wi-Fi");
+//   unsigned long start=millis();
+//   while(WiFi.status()!=WL_CONNECTED){
+//     delay(WIFI_RETRY_DELAY_MS); Serial.print(".");
+//     if(millis()-start>30000){           // 30s timeout
+//       Serial.println("❌ WiFi failed"); return;
+//     }
+//   }
+//   Serial.printf("\n✅ Wi-Fi connected: %s\n",WiFi.localIP().toString().c_str());
+// }
+
+// // ------------------------- NTP (Time sync) -------------------------
+// // We ask time servers for the current time so our logs have proper timestamps.
+// void initNTP(){
+//   configTime(TZ_OFFSET_SECONDS,0,"pool.ntp.org","time.nist.gov","time.google.com");
+//   struct tm tmi;
+//   for(int i=0;i<15;i++){
+//     if(getLocalTime(&tmi,1000)) return; // wait up to 1s each try
+//     delay(500);                         // small pause between retries
+//   }
+// }
+
+// // nowTimestamp(): "YYYY-MM-DD HH:MM:SS" or "unknown" if time not ready yet
+// String nowTimestamp(){
+//   struct tm ti;
+//   if(getLocalTime(&ti)){
+//     char buf[24]; // enough for "YYYY-MM-DD HH:MM:SS\0"
+//     strftime(buf,sizeof(buf),"%Y-%m-%d %H:%M:%S",&ti);
+//     return String(buf);
+//   }
+//   return String("unknown");
+// }
+
+// // nowEpochMs(): milliseconds since Jan 1, 1970 (used for heartbeat)
+// // If time not ready, fall back to millis().
+// int64_t nowEpochMs(){
+//   time_t s=time(nullptr);
+//   if(s<=0) return (int64_t)millis();
+//   return (int64_t)s*1000LL;
+// }
+
+// // ------------------------- FIREBASE -------------------------
+// // We set keys, URL, and start the RTDB connection.
+// // Then we log "last_boot" and a "heartbeat" timestamp.
+// // JSON vs direct set: we use simple set for primitives, JSON for structured event payloads.
+// void initFirebase(){
+//   config.api_key=API_KEY;
+//   config.database_url=DATABASE_URL;
+//   config.signer.test_mode=true; // anonymous, easy for learning; secure rules needed for production!
+//   Firebase.begin(&config,&auth);
+//   Firebase.reconnectWiFi(true);
+
+//   Firebase.RTDB.setString(&fbdo,"/health/last_boot",nowTimestamp());
+
+//   // ORIGINAL: writing epoch millis using 32-bit setInt may overflow on some platforms
+//   // Firebase.RTDB.setInt(&fbdo,"/health/heartbeat",nowEpochMs());
+//   // ✅ FIX: use 64-bit where supported by library (setInt64) to store ms safely
+//   //Firebase.RTDB.setInt64(&fbdo,"/health/heartbeat",nowEpochMs());
+//     Firebase.RTDB.setInt(&fbdo,"/health/heartbeat",nowEpochMs());
+
+//   Serial.println("✅ Firebase ready");
+// }
+
+// // ------------------------- OFFLINE QUEUE → CLOUD PUSH -------------------------
+// // Strategy: each loop, try to push *one* queued event if online. This avoids big bursts.
+// // If push fails, we put it back (re-queue) so it’s not lost.
+// void serviceOfflineQueue(){
+//   if(WiFi.status()!=WL_CONNECTED) return; // no road, no push
+
+//   EventItem ev;
+//   if(!queuePop(ev)) return; // nothing to send
+
+//   // Build JSON payload like:
+//   // { "sensor": "motion", "event": "detected", "time": "2025-08-10 12:34:56" }
+//   // WHY JSON? Cloud speaks this format clearly, easy to query and visualize.
+//   FirebaseJson json;
+//   json.set("sensor",ev.sensor);
+//   json.set("event",ev.event);
+//   json.set("time",ev.timeStr);
+
+//   // pushJSON() creates a unique child under /events so we don’t overwrite previous logs.
+//   if(!Firebase.RTDB.pushJSON(&fbdo,"/events",&json)){
+//     // If failed (e.g., cloud hiccup), put it back at the end of the queue.
+//     // This is a simple retry mechanism (no infinite loop because only 1 event processed per loop).
+//     queuePush(ev.sensor,ev.event,ev.timeStr);
+//   }
+// }
+
+// // ------------------------- HEARTBEAT -------------------------
+// // Every HEARTBEAT_MS, we update a timestamp so dashboard/frontend knows the device is alive.
+// void sendHeartbeatIfDue(){
+//   unsigned long now=millis();
+//   if(now-lastHeartbeatMs<HEARTBEAT_MS) return;  
+//   lastHeartbeatMs=now;
+//   if(WiFi.status()==WL_CONNECTED){
+//     // ORIGINAL:
+//     // Firebase.RTDB.setInt(&fbdo,"/health/heartbeat",nowEpochMs());
+//     // ✅ FIX: keep consistent with 64-bit
+//     Firebase.RTDB.setInt(&fbdo,"/health/heartbeat",nowEpochMs());
+//   }
+// }
+
+// // ------------------------- OLED -------------------------
+// // Shows a tiny recent-history of events. Simple, readable, no animations.
+// void updateOLED(){
+//   display.clearBuffer();
+//   display.setFont(u8g2_font_6x12_tf);
+//   display.drawStr(0,12,"Event Log:");
+//   for(int i=0;i<OLED_LOG_LINES;i++){
+//     int idx=(oledLogIndex+i)%OLED_LOG_LINES;
+//     if(strlen(oledLog[idx])>0) display.drawStr(0,24+i*12,oledLog[idx]);
+//   }
+//   display.sendBuffer();
+// }
+
+// // /******************************************************************************************
+// //  * END OF PROJECT
+// //  *
+// //  * Key Changes (Old → New) — with comments left at change sites:
+// //  * 1) Firebase URL requires "https://" prefix for some library versions.
+// //  * 2) Safer char[] copies with strncpy + manual '\0' (avoid overflow).
+// //  * 3) OLED time substring now defensive if timestamp is "unknown".
+// //  * 4) Heartbeat stored with setInt64 to avoid 32-bit overflow for epoch ms.
+// //  *
+// //  * Firebase Notes:
+// //  * - /events holds motion events with sensor/event/time JSON.
+// //  * - /commands/led controls the LED and plays tracks 3/4.
+// //  *
+// //  * TERM GLOSSARY (Quick Recap)
+// //  * - Debounce: ignore quick bounces like a doorbell pressed rapidly in a few ms.
+// //  * - Guard time (MOTION_GUARD_MS): prevent multiple rapid “on/off” reports.
+// //  * - Queue: first come, first served list to send later if offline.
+// //  * - Blocking: actions that stop other tasks; avoided in loop except at startup.
+// //  * - JSON: cloud-friendly structured text { "key": "value" }.
+// //  * - char[] vs String: char[] = fixed memory (predictable); String = flexible but can fragment heap.
+// //  ******************************************************************************************/
+
+
+
+
+
+
+///////////////////////=======================================================workuing auto/manual mode but hangs sometimes, command on playsn once prssxxxxxxxxxxxxxxx
+
+// // ESP32 Smart Doorbell – Fixed Auto Mode Version
+// // Auto vs Manual mode behavior fixed, no track collisions
+// // Works with Firebase RTDB + DFPlayer Mini + OLED
+
+// #include <WiFi.h>
+// #include <Firebase_ESP_Client.h>
+// #include "addons/TokenHelper.h"
+// #include "addons/RTDBHelper.h"
+// #include <Wire.h>
+// #include <U8g2lib.h>
+// #include <DFRobotDFPlayerMini.h>
+
+// // ------------------ HARDWARE ------------------
+// HardwareSerial mySerial(2); // RX=16, TX=17
+// DFRobotDFPlayerMini myDFPlayer;
+// U8G2_SH1106_128X64_NONAME_F_HW_I2C display(U8G2_R0, U8X8_PIN_NONE);
+
+// // ------------------ CONFIG ------------------
+// static const char* WIFI_SSID = "testwifi";
+// static const char* WIFI_PASS = "00000YCT";
+
+// #define API_KEY      "AIzaSyCjtLwMkP0uh9Vsw454W9aO5CejbzA87yg"
+// #define DATABASE_URL "doorbell-test-6e9a5-default-rtdb.firebaseio.com"
+
+// #define TZ_OFFSET_SECONDS 3600 // adjust timezone
+
+// FirebaseData fbdo;
+// FirebaseAuth auth;
+// FirebaseConfig config;
+
+// // ------------------ PINS ------------------
+// #define IR_BUTTON_PIN 15
+// #define PIR_PIN       4
+// #define LED_PIN       2
+
+// // ------------------ TIMING ------------------
+// #define DEBOUNCE_MS        40UL
+// #define MOTION_GUARD_MS    500UL
+// #define COMMAND_POLL_MS    500UL
+
+// // ------------------ STATE ------------------
+// bool lastMotionState = LOW;
+// unsigned long lastMotionEventMs = 0;
+// unsigned long lastCmdPollMs = 0;
+// unsigned long lastHeartbeat = 0;
+
+// unsigned long presenceStartMs = 0;
+// bool inVisit = false;
+// bool warningPlayedForVisit = false;
+// bool playedTrack1ThisVisit = false;
+
+// bool autoSeqScheduled = false;
+// unsigned long autoSeqPlayAtMs = 0;
+// int autoSeqTrackNumber = 0;
+
+// bool audioPlaying = false;
+// unsigned long audioEndTime = 0;
+
+// String lastMode = "manual";
+// String lastAudioKey = "";
+
+// // ------------------ OLED LOG ------------------
+// #define OLED_LOG_LINES 5
+// char oledLog[OLED_LOG_LINES][32];
+// int oledLogIndex = 0;
+
+// void updateOLED(){
+//   display.clearBuffer();
+//   display.setFont(u8g2_font_6x12_tf);
+//   display.drawStr(0,12,"Event Log:");
+//   for(int i=0;i<OLED_LOG_LINES;i++){
+//     int idx = (oledLogIndex + i) % OLED_LOG_LINES;
+//     if(strlen(oledLog[idx])>0) display.drawStr(0,24+i*12, oledLog[idx]);
+//   }
+//   display.sendBuffer();
+// }
+// void logOLED(const char* msg){
+//   strncpy(oledLog[oledLogIndex], msg, sizeof(oledLog[oledLogIndex])-1);
+//   oledLog[oledLogIndex][sizeof(oledLog[oledLogIndex])-1] = '\0';
+//   oledLogIndex = (oledLogIndex + 1) % OLED_LOG_LINES;
+//   updateOLED();
+// }
+
+// // ------------------ TIME HELPERS ------------------
+// String nowTimestamp(){
+//   struct tm ti;
+//   if(getLocalTime(&ti)){
+//     char buf[24];
+//     strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &ti);
+//     return String(buf);
+//   }
+//   return "unknown";
+// }
+// int64_t nowEpochMs(){
+//   time_t s = time(nullptr);
+//   if(s <= 0) return millis();
+//   return (int64_t)s * 1000LL;
+// }
+
+// // ------------------ DATABASE ------------------
+// void pushEventToDB(const char* sensor, const char* event, const char* origin){
+//   if(WiFi.status() != WL_CONNECTED) return;
+//   FirebaseJson json;
+//   json.set("sensor", sensor);
+//   json.set("event", event);
+//   json.set("time", nowTimestamp().c_str());
+//   Firebase.RTDB.pushJSON(&fbdo, "/events", &json);
+//   char b[64]; snprintf(b, sizeof(b), "%s:%s", sensor, event);
+//   logOLED(b);
+// }
+
+// // ------------------ AUDIO ------------------
+// void playTrack(int track, unsigned long durationMs){
+//   if(track <= 0 || audioPlaying) return;
+//   myDFPlayer.stop();
+//   delay(40);
+//   myDFPlayer.play(track);
+//   audioPlaying = true;
+//   audioEndTime = millis() + durationMs;
+//   Serial.printf("▶ Played track %d\n", track);
+// }
+
+// // Tracks duration in ms (adjust to your actual MP3 length)
+// unsigned long trackDuration(int track){
+//   switch(track){
+//     case 1: return 4000UL; // Track 1 ~4s
+//     case 2: return 3000UL; // Track 2 ~3s
+//     case 5: return 5000UL; // Linger warning ~5s
+//     default: return 3000UL;
+//   }
+// }
+
+// void scheduleAutoSequence(int track, unsigned long delayMs){
+//   autoSeqScheduled = true;
+//   autoSeqPlayAtMs = millis() + delayMs;
+//   autoSeqTrackNumber = track;
+// }
+
+// // ------------------ COMMANDS ------------------
+// void handleAudioCommand(const String &cmd, int track){
+//   if(!inVisit) return;
+//   autoSeqScheduled = false;
+//   playTrack(track, trackDuration(track));
+//   pushEventToDB("audio_cmd", cmd.c_str(), "web");
+// }
+
+// void pollLedCommand(){
+//   static String lastCmd = "";
+//   if(!Firebase.RTDB.getString(&fbdo, "/commands/led")) return;
+//   String cmd = fbdo.stringData();
+//   if(cmd == lastCmd) return;
+//   lastCmd = cmd;
+//   if(cmd == "ON") digitalWrite(LED_PIN, HIGH);
+//   else if(cmd == "OFF") digitalWrite(LED_PIN, LOW);
+// }
+
+// void pollModeAndAudio(){
+//   if(Firebase.RTDB.getString(&fbdo, "/commands/mode")){
+//     String mode = fbdo.stringData();
+//     if(mode != lastMode) lastMode = mode;
+//   }
+//   String cmdVal=""; int trackVal=0;
+//   if(Firebase.RTDB.getString(&fbdo, "/commands/audio/cmd")) cmdVal = fbdo.stringData();
+//   if(Firebase.RTDB.getInt(&fbdo, "/commands/audio/track")) trackVal = fbdo.intData();
+//   if(cmdVal.length() && trackVal>0){
+//     String key = cmdVal + ":" + trackVal;
+//     if(key != lastAudioKey){ lastAudioKey = key; handleAudioCommand(cmdVal, trackVal); }
+//   }
+// }
+
+// // ------------------ SENSORS ------------------
+// void handleSensors(){
+//   static bool stableIRState = HIGH;
+//   static unsigned long lastDebounceTimeIR = 0;
+//   bool irReading = digitalRead(IR_BUTTON_PIN);
+//   bool pirReading = digitalRead(PIR_PIN);
+//   bool combined = (irReading==LOW || pirReading==HIGH)?HIGH:LOW;
+//   unsigned long now = millis();
+
+//   if(irReading != stableIRState){ lastDebounceTimeIR = now; stableIRState = irReading; }
+//   if(now - lastDebounceTimeIR < DEBOUNCE_MS) return;
+
+//   if(lastMotionState==LOW && combined==HIGH){
+//     if(now - lastMotionEventMs > MOTION_GUARD_MS){
+//       if(inVisit && (now - presenceStartMs < 20000UL)){ lastMotionEventMs = now; return; }
+//       pushEventToDB("motion","detected","motion");
+//       inVisit = true; presenceStartMs = now;
+//       warningPlayedForVisit = false; playedTrack1ThisVisit = false;
+
+//       if(lastMode=="auto"){
+//         if(!playedTrack1ThisVisit){ playTrack(1, trackDuration(1)); playedTrack1ThisVisit=true; }
+//         if(!autoSeqScheduled){ scheduleAutoSequence(2, trackDuration(1)+300); pushEventToDB("system","auto_sequence_started","auto"); }
+//       } else {
+//         if(!playedTrack1ThisVisit){ playTrack(1, trackDuration(1)); playedTrack1ThisVisit=true; }
+//         pushEventToDB("system","manual_visit_started","manual");
+//       }
+//       lastMotionEventMs=now;
+//     }
+//   }
+
+//   if(lastMotionState==HIGH && combined==LOW){
+//     if(now - lastMotionEventMs > MOTION_GUARD_MS){
+//       pushEventToDB("motion","ended","motion");
+//       inVisit=false; presenceStartMs=0;
+//       warningPlayedForVisit=false; autoSeqScheduled=false;
+//       playedTrack1ThisVisit=false;
+//       lastMotionEventMs=now;
+//     }
+//   }
+//   lastMotionState=combined;
+// }
+
+// // ------------------ INIT ------------------
+// void connectWiFiBlocking(){
+//   WiFi.mode(WIFI_STA); WiFi.setSleep(false); WiFi.begin(WIFI_SSID, WIFI_PASS);
+//   while(WiFi.status()!=WL_CONNECTED){ delay(300); Serial.print("."); }
+//   Serial.printf("\n✅ WiFi: %s\n", WiFi.localIP().toString().c_str());
+// }
+// void initNTP(){
+//   configTime(TZ_OFFSET_SECONDS,0,"pool.ntp.org","time.nist.gov","time.google.com");
+//   struct tm t; for(int i=0;i<10;i++){ if(getLocalTime(&t,1000)) break; delay(300);} 
+// }
+// void initFirebase(){
+//   config.api_key=API_KEY; config.database_url=DATABASE_URL; config.signer.test_mode=true;
+//   Firebase.begin(&config,&auth); Firebase.reconnectWiFi(true);
+//   Firebase.RTDB.setString(&fbdo,"/health/last_boot",nowTimestamp());
+//   Firebase.RTDB.setInt(&fbdo,"/health/heartbeat",nowEpochMs());
+//   Firebase.RTDB.setString(&fbdo,"/status/conductor","Online");
+//   pushEventToDB("system","boot","esp32");
+// }
+
+// // ------------------ SETUP ------------------
+// void setup(){
+//   Serial.begin(115200);
+//   pinMode(IR_BUTTON_PIN,INPUT_PULLUP);
+//   pinMode(PIR_PIN,INPUT);
+//   pinMode(LED_PIN,OUTPUT);
+
+//   Wire.begin(21,22);
+//   display.begin(); display.clearBuffer(); display.sendBuffer();
+
+//   mySerial.begin(9600,SERIAL_8N1,16,17);
+//   myDFPlayer.begin(mySerial,true,true);
+//   myDFPlayer.volume(30);
+
+//   connectWiFiBlocking();
+//   initNTP();
+//   initFirebase();
+
+//   if(Firebase.RTDB.getString(&fbdo,"/commands/mode"))
+//     lastMode=fbdo.stringData();
+//   else
+//     Firebase.RTDB.setString(&fbdo,"/commands/mode","manual");
+// }
+
+// // ------------------ LOOP ------------------
+// void loop(){
+//   unsigned long now = millis();
+
+//   if(Firebase.ready() && WiFi.status()==WL_CONNECTED && now-lastHeartbeat>10000UL){
+//     lastHeartbeat = now;
+//     Firebase.RTDB.setInt(&fbdo,"/health/heartbeat",nowEpochMs());
+//     Firebase.RTDB.setString(&fbdo,"/status/conductor","Online");
+//   }
+
+//   handleSensors();
+
+//   if(now - lastCmdPollMs >= COMMAND_POLL_MS){
+//     pollLedCommand();
+//     pollModeAndAudio();
+//     lastCmdPollMs = now;
+//   }
+
+//   // handle auto sequence play
+//   if(autoSeqScheduled && !audioPlaying && now >= autoSeqPlayAtMs){
+//     autoSeqScheduled = false;
+//     playTrack(autoSeqTrackNumber, trackDuration(autoSeqTrackNumber));
+//     pushEventToDB("system","auto_followup_played","auto");
+//   }
+
+//   // handle audio completion
+//   if(audioPlaying && now >= audioEndTime){
+//     audioPlaying = false;
+//   }
+
+//   // linger warning if presence lasts >=20s (auto only)
+//   if(inVisit && lastMode=="auto" && !warningPlayedForVisit && !audioPlaying && (now - presenceStartMs >= 20000UL)){
+//     playTrack(5, trackDuration(5));
+//     warningPlayedForVisit = true;
+//     pushEventToDB("system","linger_warning_played","auto");
+//   }
+
+//   yield();
+// }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// // ============================================================================
+// // ESP32 Smart Doorbell – Final Version
+// // Auto vs Manual modes handled properly
+// // Manual C1–C4 always work (before, during, after motion)
+// // Firebase RTDB + DFPlayer Mini + OLED
+// // Safe against hangs, logs to OLED + Firebase
+// // ============================================================================
+
+// #include <WiFi.h>
+// #include <Firebase_ESP_Client.h>
+// #include "addons/TokenHelper.h"
+// #include "addons/RTDBHelper.h"
+// #include <Wire.h>
+// #include <U8g2lib.h>
+// #include <DFRobotDFPlayerMini.h>
+
+// // ------------------ HARDWARE ------------------
+// HardwareSerial mySerial(2);   // RX=16, TX=17
+// DFRobotDFPlayerMini myDFPlayer;
+// U8G2_SH1106_128X64_NONAME_F_HW_I2C display(U8G2_R0, U8X8_PIN_NONE);
+
+// // ------------------ WIFI + FIREBASE CONFIG ------------------
+// static const char* WIFI_SSID = "testwifi";
+// static const char* WIFI_PASS = "00000YCT";
+
+// #define API_KEY      "AIzaSyCjtLwMkP0uh9Vsw454W9aO5CejbzA87yg"
+// #define DATABASE_URL "doorbell-test-6e9a5-default-rtdb.firebaseio.com"
+
+// #define TZ_OFFSET_SECONDS 3600   // Adjust for your timezone
+
+// FirebaseData fbdo;
+// FirebaseAuth auth;
+// FirebaseConfig config;
+
+// // ------------------ PINS ------------------
+// #define IR_BUTTON_PIN 15
+// #define PIR_PIN       4
+// #define LED_PIN       2
+
+// // ------------------ TIMING ------------------
+// #define DEBOUNCE_MS        40UL
+// #define MOTION_GUARD_MS    500UL
+// #define COMMAND_POLL_MS    500UL
+// #define HEARTBEAT_MS       10000UL
+// #define WIFI_RETRY_MS      5000UL
+// #define DFPLAYER_GUARD_MS  50UL    // small gap between stop() & play()
+
+// // ------------------ STATE ------------------
+// bool lastMotionState = LOW;
+// unsigned long lastMotionEventMs = 0;
+// unsigned long lastCmdPollMs = 0;
+// unsigned long lastHeartbeatMs = 0;
+// unsigned long lastWiFiCheckMs = 0;
+
+// unsigned long presenceStartMs = 0;
+// bool inVisit = false;
+// bool warningPlayedForVisit = false;
+// bool playedTrack1ThisVisit = false;
+
+// bool autoSeqScheduled = false;
+// unsigned long autoSeqPlayAtMs = 0;
+// int autoSeqTrackNumber = 0;
+
+// bool audioPlaying = false;
+// unsigned long audioEndTime = 0;
+
+// String lastMode = "manual";
+// String lastAudioKey = "";
+
+// // ------------------ OLED LOG ------------------
+// #define OLED_LOG_LINES 5
+// char oledLog[OLED_LOG_LINES][32];
+// int oledLogIndex = 0;
+
+// void updateOLED() {
+//   display.clearBuffer();
+//   display.setFont(u8g2_font_6x12_tf);
+//   display.drawStr(0, 12, "Event Log:");
+//   for (int i = 0; i < OLED_LOG_LINES; i++) {
+//     int idx = (oledLogIndex + i) % OLED_LOG_LINES;
+//     if (strlen(oledLog[idx]) > 0)
+//       display.drawStr(0, 24 + i * 12, oledLog[idx]);
+//   }
+//   display.sendBuffer();
+// }
+// void logOLED(const char* msg) {
+//   strncpy(oledLog[oledLogIndex], msg, sizeof(oledLog[oledLogIndex]) - 1);
+//   oledLog[oledLogIndex][sizeof(oledLog[oledLogIndex]) - 1] = '\0';
+//   oledLogIndex = (oledLogIndex + 1) % OLED_LOG_LINES;
+//   updateOLED();
+// }
+
+// // ------------------ TIME HELPERS ------------------
+// String nowTimestamp() {
+//   struct tm ti;
+//   if (getLocalTime(&ti)) {
+//     char buf[24];
+//     strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &ti);
+//     return String(buf);
+//   }
+//   return "unknown";
+// }
+// int64_t nowEpochMs() {
+//   time_t s = time(nullptr);
+//   if (s <= 0) return millis();
+//   return (int64_t)s * 1000LL;
+// }
+
+// // ------------------ DATABASE ------------------
+// void pushEventToDB(const char* sensor, const char* event, const char* origin) {
+//   if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) return;
+//   FirebaseJson json;
+//   json.set("sensor", sensor);
+//   json.set("event", event);
+//   json.set("time", nowTimestamp().c_str());
+//   Firebase.RTDB.pushJSON(&fbdo, "/events", &json);
+//   char b[64]; snprintf(b, sizeof(b), "%s:%s", sensor, event);
+//   logOLED(b);
+// }
+
+// // ------------------ AUDIO ------------------
+// void playTrack(int track, unsigned long durationMs) {
+//   if (track <= 0 || audioPlaying) return;
+
+//   static unsigned long lastStopMs = 0;
+//   if (millis() - lastStopMs < DFPLAYER_GUARD_MS) return;
+
+//   myDFPlayer.stop();
+//   lastStopMs = millis();
+
+//   myDFPlayer.play(track);
+//   audioPlaying = true;
+//   audioEndTime = millis() + durationMs;
+//   Serial.printf("▶ Played track %d\n", track);
+// }
+
+// unsigned long trackDuration(int track) {
+//   switch (track) {
+//     case 1: return 4000UL; // Track 1 ~4s
+//     case 2: return 3000UL; // Track 2 ~3s
+//     case 5: return 5000UL; // Warning ~5s
+//     default: return 3000UL;
+//   }
+// }
+
+// void scheduleAutoSequence(int track, unsigned long delayMs) {
+//   autoSeqScheduled = true;
+//   autoSeqPlayAtMs = millis() + delayMs;
+//   autoSeqTrackNumber = track;
+// }
+
+// void handleAudioCommand(const String &cmd, int track) {
+//   if (track <= 0) {
+//     Serial.printf("⚠️ Ignored command %s (invalid track)\n", cmd.c_str());
+//     return;
+//   }
+
+//   // cancel auto-sequence if user overrides
+//   autoSeqScheduled = false;
+
+//   // try to play track
+//   if (!audioPlaying) {
+//     playTrack(track, trackDuration(track));
+//     pushEventToDB("audio_cmd", cmd.c_str(), "web");
+//     Serial.printf("✅ Played command %s (track %d)\n", cmd.c_str(), track);
+//   } else {
+//     Serial.printf("⏸ Ignored command %s (track %d) - audio already playing\n",
+//                   cmd.c_str(), track);
+//   }
+// }
+
+
+
+
+// // ------------------ COMMAND POLLING ------------------
+// void pollLedCommand() {
+//   static String lastCmd = "";
+//   if (!Firebase.RTDB.getString(&fbdo, "/commands/led")) return;
+//   String cmd = fbdo.stringData();
+//   if (cmd == lastCmd) return;
+//   lastCmd = cmd;
+//   if (cmd == "ON") digitalWrite(LED_PIN, HIGH);
+//   else if (cmd == "OFF") digitalWrite(LED_PIN, LOW);
+// }
+
+// void pollModeAndAudio() {
+//   if (Firebase.RTDB.getString(&fbdo, "/commands/mode")) {
+//     String mode = fbdo.stringData();
+//     if (mode != lastMode) lastMode = mode;
+//   }
+//   String cmdVal = ""; int trackVal = 0;
+//   if (Firebase.RTDB.getString(&fbdo, "/commands/audio/cmd")) cmdVal = fbdo.stringData();
+//   if (Firebase.RTDB.getInt(&fbdo, "/commands/audio/track")) trackVal = fbdo.intData();
+//   if (cmdVal.length() && trackVal > 0) {
+//     String key = cmdVal + ":" + trackVal;
+//     if (key != lastAudioKey) {
+//       lastAudioKey = key;
+//       handleAudioCommand(cmdVal, trackVal);
+//     }
+//   }
+// }
+
+// // ------------------ SENSORS ------------------
+// void handleSensors() {
+//   static bool stableIRState = HIGH;
+//   static unsigned long lastDebounceTimeIR = 0;
+//   bool irReading = digitalRead(IR_BUTTON_PIN);
+//   bool pirReading = digitalRead(PIR_PIN);
+//   bool combined = (irReading == LOW || pirReading == HIGH) ? HIGH : LOW;
+//   unsigned long now = millis();
+
+//   // debounce IR button
+//   if (irReading != stableIRState) {
+//     lastDebounceTimeIR = now;
+//     stableIRState = irReading;
+//   }
+//   if (now - lastDebounceTimeIR < DEBOUNCE_MS) return;
+
+//   // motion detected
+//   if (lastMotionState == LOW && combined == HIGH) {
+//     if (now - lastMotionEventMs > MOTION_GUARD_MS) {
+//       if (inVisit && (now - presenceStartMs < 20000UL)) {
+//         lastMotionEventMs = now;
+//         Serial.println("⚠️ Motion ignored (still same visit)");
+//         return;
+//       }
+
+//       pushEventToDB("motion", "detected", "motion");
+//       Serial.println("📡 Motion detected → visit started");
+//       logOLED("Motion detected");
+
+//       inVisit = true;
+//       presenceStartMs = now;
+//       warningPlayedForVisit = false;
+//       playedTrack1ThisVisit = false;
+
+//       if (lastMode == "auto") {
+//         Serial.println("Mode=auto → play Track1 + schedule followup");
+//         if (!playedTrack1ThisVisit) {
+//           playTrack(1, trackDuration(1));
+//           playedTrack1ThisVisit = true;
+//         }
+//         if (!autoSeqScheduled) {
+//           scheduleAutoSequence(2, trackDuration(1) + 300);
+//           pushEventToDB("system", "auto_sequence_started", "auto");
+//           Serial.println("✅ Auto sequence scheduled (Track2)");
+//         }
+//       } else {
+//         Serial.println("Mode=manual → play Track1 only");
+//         if (!playedTrack1ThisVisit) {
+//           playTrack(1, trackDuration(1));
+//           playedTrack1ThisVisit = true;
+//         }
+//         pushEventToDB("system", "manual_visit_started", "manual");
+//       }
+//       lastMotionEventMs = now;
+//     }
+//   }
+
+//   // motion ended
+//   if (lastMotionState == HIGH && combined == LOW) {
+//     if (now - lastMotionEventMs > MOTION_GUARD_MS) {
+//       pushEventToDB("motion", "ended", "motion");
+//       Serial.println("🏁 Motion ended → visit finished");
+//       logOLED("Motion ended");
+
+//       inVisit = false;
+//       presenceStartMs = 0;
+//       warningPlayedForVisit = false;
+//       autoSeqScheduled = false;
+//       playedTrack1ThisVisit = false;
+//       lastMotionEventMs = now;
+//     }
+//   }
+
+//   lastMotionState = combined;
+// }
+
+// // ------------------ INIT ------------------
+// void connectWiFiNonBlocking() {
+//   if (WiFi.status() == WL_CONNECTED) return;
+//   WiFi.mode(WIFI_STA); WiFi.setSleep(false);
+//   WiFi.begin(WIFI_SSID, WIFI_PASS);
+//   Serial.println("Connecting WiFi...");
+// }
+
+// void initNTP() {
+//   configTime(TZ_OFFSET_SECONDS, 0, "pool.ntp.org", "time.nist.gov", "time.google.com");
+// }
+
+// void initFirebase() {
+//   config.api_key = API_KEY;
+//   config.database_url = DATABASE_URL;
+//   config.signer.test_mode = true;
+//   Firebase.begin(&config, &auth);
+//   Firebase.reconnectWiFi(true);
+//   Firebase.RTDB.setString(&fbdo, "/health/last_boot", nowTimestamp());
+//   Firebase.RTDB.setInt(&fbdo, "/health/heartbeat", nowEpochMs());
+//   Firebase.RTDB.setString(&fbdo, "/status/conductor", "Online");
+//   pushEventToDB("system", "boot", "esp32");
+// }
+
+// // ------------------ SETUP ------------------
+// void setup() {
+//   Serial.begin(115200);
+//   pinMode(IR_BUTTON_PIN, INPUT_PULLUP);
+//   pinMode(PIR_PIN, INPUT);
+//   pinMode(LED_PIN, OUTPUT);
+
+//   Wire.begin(21, 22);
+//   display.begin(); display.clearBuffer(); display.sendBuffer();
+
+//   mySerial.begin(9600, SERIAL_8N1, 16, 17);
+//   if (!myDFPlayer.begin(mySerial, true, true)) {
+//     Serial.println("DFPlayer init failed!");
+//   }
+//   myDFPlayer.volume(30);
+
+//   connectWiFiNonBlocking();
+//   initNTP();
+//   initFirebase();
+
+//   if (Firebase.RTDB.getString(&fbdo, "/commands/mode"))
+//     lastMode = fbdo.stringData();
+//   else
+//     Firebase.RTDB.setString(&fbdo, "/commands/mode", "manual");
+// }
+
+// // ------------------ LOOP ------------------
+// void loop() {
+//   unsigned long now = millis();
+
+//   // WiFi auto-reconnect
+//   if (now - lastWiFiCheckMs > WIFI_RETRY_MS) {
+//     lastWiFiCheckMs = now;
+//     if (WiFi.status() != WL_CONNECTED) {
+//       connectWiFiNonBlocking();
+//     }
+//   }
+
+//   // heartbeat to Firebase
+//   if (Firebase.ready() && WiFi.status() == WL_CONNECTED && now - lastHeartbeatMs > HEARTBEAT_MS) {
+//     lastHeartbeatMs = now;
+//     Firebase.RTDB.setInt(&fbdo, "/health/heartbeat", nowEpochMs());
+//     Firebase.RTDB.setString(&fbdo, "/status/conductor", "Online");
+//   }
+
+//   // handle sensors
+//   handleSensors();
+
+//   // poll commands
+//   if (now - lastCmdPollMs >= COMMAND_POLL_MS) {
+//     pollLedCommand();
+//     pollModeAndAudio();
+//     lastCmdPollMs = now;
+//   }
+
+//   // auto-sequence playback
+//   if (autoSeqScheduled && !audioPlaying && now >= autoSeqPlayAtMs) {
+//     autoSeqScheduled = false;
+//     playTrack(autoSeqTrackNumber, trackDuration(autoSeqTrackNumber));
+//     pushEventToDB("system", "auto_followup_played", "auto");
+//   }
+
+//   // end audio when duration elapsed
+//   if (audioPlaying && now >= audioEndTime) {
+//     audioPlaying = false;
+//   }
+
+//   // linger warning if visitor stays >40s (auto only)
+//   if (inVisit && lastMode == "auto" && !warningPlayedForVisit && !audioPlaying && (now - presenceStartMs >= 40000UL)) {
+//     playTrack(5, trackDuration(4));
+//     warningPlayedForVisit = true;
+//     pushEventToDB("system", "linger_warning_played", "auto");
+//   }
+
+//   yield(); // allow WiFi/Firebase background tasks
+// }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// #include <WiFi.h>
+// #include <Firebase_ESP_Client.h>
+// #include "addons/TokenHelper.h"
+// #include "addons/RTDBHelper.h"
+// #include <Wire.h>
+// #include <U8g2lib.h>
+// #include <DFRobotDFPlayerMini.h>
+
+// // ------------------ HARDWARE ------------------
+// HardwareSerial mySerial(2);   // RX=16, TX=17
+// DFRobotDFPlayerMini myDFPlayer;
+// U8G2_SH1106_128X64_NONAME_F_HW_I2C display(U8G2_R0, U8X8_PIN_NONE);
+
+// // ------------------ WIFI + FIREBASE CONFIG ------------------
+// static const char* WIFI_SSID = "testwifi";
+// static const char* WIFI_PASS = "00000YCT";
+
+// #define API_KEY      "AIzaSyCjtLwMkP0uh9Vsw454W9aO5CejbzA87yg"
+// #define DATABASE_URL "doorbell-test-6e9a5-default-rtdb.firebaseio.com"
+
+// #define TZ_OFFSET_SECONDS 3600   // Adjust for your timezone
+
+// FirebaseData fbdo;
+// FirebaseAuth auth;
+// FirebaseConfig config;
+
+// // ------------------ PINS ------------------
+// #define IR_BUTTON_PIN 15
+// #define PIR_PIN       4
+// #define LED_PIN       2
+
+// // ------------------ TIMING ------------------
+// #define DEBOUNCE_MS        40UL
+// #define MOTION_GUARD_MS    500UL
+// // #define COMMAND_POLL_MS    500UL
+// #define COMMAND_POLL_MS    100UL
+// #define HEARTBEAT_MS       10000UL
+// #define WIFI_RETRY_MS      5000UL
+// #define DFPLAYER_GUARD_MS  50UL    // small gap between stop() & play()
+
+// // ------------------ STATE ------------------
+// bool lastMotionState = LOW;
+// unsigned long lastMotionEventMs = 0;
+// unsigned long lastCmdPollMs = 0;
+// unsigned long lastHeartbeatMs = 0;
+// unsigned long lastWiFiCheckMs = 0;
+
+// unsigned long presenceStartMs = 0;
+// bool inVisit = false;
+// bool warningPlayedForVisit = false;
+// bool playedTrack1ThisVisit = false;
+
+// bool autoSeqScheduled = false;
+// unsigned long autoSeqPlayAtMs = 0;
+// int autoSeqTrackNumber = 0;
+
+// bool audioPlaying = false;
+// unsigned long audioEndTime = 0;
+
+// String lastMode = "manual";
+// String lastAudioKey = "";
+
+// // ------------------ OLED LOG ------------------
+// #define OLED_LOG_LINES 5
+// char oledLog[OLED_LOG_LINES][32];
+// int oledLogIndex = 0;
+
+// void updateOLED() {
+//   display.clearBuffer();
+//   display.setFont(u8g2_font_6x12_tf);
+//   display.drawStr(0, 12, "Event Log:");
+//   for (int i = 0; i < OLED_LOG_LINES; i++) {
+//     int idx = (oledLogIndex + i) % OLED_LOG_LINES;
+//     if (strlen(oledLog[idx]) > 0)
+//       display.drawStr(0, 24 + i * 12, oledLog[idx]);
+//   }
+//   display.sendBuffer();
+// }
+// void logOLED(const char* msg) {
+//   strncpy(oledLog[oledLogIndex], msg, sizeof(oledLog[oledLogIndex]) - 1);
+//   oledLog[oledLogIndex][sizeof(oledLog[oledLogIndex]) - 1] = '\0';
+//   oledLogIndex = (oledLogIndex + 1) % OLED_LOG_LINES;
+//   updateOLED();
+// }
+
+// // ------------------ TIME HELPERS ------------------
+// String nowTimestamp() {
+//   struct tm ti;
+//   if (getLocalTime(&ti)) {
+//     char buf[24];
+//     strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &ti);
+//     return String(buf);
+//   }
+//   return "unknown";
+// }
+// int64_t nowEpochMs() {
+//   time_t s = time(nullptr);
+//   if (s <= 0) return millis();
+//   return (int64_t)s * 1000LL;
+// }
+
+// // ------------------ DATABASE ------------------
+// void pushEventToDB(const char* sensor, const char* event, const char* origin) {
+//   if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) return;
+//   FirebaseJson json;
+//   json.set("sensor", sensor);
+//   json.set("event", event);
+//   json.set("time", nowTimestamp().c_str());
+//   Firebase.RTDB.pushJSON(&fbdo, "/events", &json);
+//   char b[64]; snprintf(b, sizeof(b), "%s:%s", sensor, event);
+//   logOLED(b);
+// }
+
+// // ------------------ AUDIO ------------------
+// void playTrack(int track, unsigned long durationMs) {
+//   if (track <= 0 || audioPlaying) return;
+
+//   static unsigned long lastStopMs = 0;
+//   if (millis() - lastStopMs < DFPLAYER_GUARD_MS) return;
+
+//   myDFPlayer.stop();
+//   lastStopMs = millis();
+
+//   myDFPlayer.play(track);
+//   audioPlaying = true;
+//   audioEndTime = millis() + durationMs;
+//   Serial.printf("▶ Played track %d\n", track);
+// }
+
+// unsigned long trackDuration(int track) {
+//   switch (track) {
+//     case 1: return 4000UL; // Track 1 ~4s
+//     case 2: return 3000UL; // Track 2 ~3s
+//     case 5: return 5000UL; // Warning ~5s
+//     default: return 3000UL;
+//   }
+// }
+
+// void scheduleAutoSequence(int track, unsigned long delayMs) {
+//   autoSeqScheduled = true;
+//   autoSeqPlayAtMs = millis() + delayMs;
+//   autoSeqTrackNumber = track;
+// }
+
+// void handleAudioCommand(const String &cmd, int track) {
+//   if (track <= 0) {
+//     Serial.printf("⚠️ Ignored command %s (invalid track)\n", cmd.c_str());
+//     return;
+//   }
+
+//   autoSeqScheduled = false; // cancel auto if manual command comes in
+
+//   if (!audioPlaying) {
+//     playTrack(track, trackDuration(track));
+//     pushEventToDB("audio_cmd", cmd.c_str(), "web");
+//     Serial.printf("✅ Played command %s (track %d)\n", cmd.c_str(), track);
+//   } else {
+//     Serial.printf("⏸ Ignored command %s (track %d) - audio already playing\n",
+//                   cmd.c_str(), track);
+//   }
+// }
+
+// // ------------------ COMMAND POLLING ------------------
+// void pollLedCommand() {
+//   static String lastCmd = "";
+//   if (!Firebase.RTDB.getString(&fbdo, "/commands/led")) return;
+//   String cmd = fbdo.stringData();
+//   if (cmd == lastCmd) return;
+//   lastCmd = cmd;
+//   if (cmd == "ON") digitalWrite(LED_PIN, HIGH);
+//   else if (cmd == "OFF") digitalWrite(LED_PIN, LOW);
+// }
+
+// void pollModeAndAudio() {
+//   // Mode
+//   if (Firebase.RTDB.getString(&fbdo, "/commands/mode")) {
+//     String mode = fbdo.stringData();
+//     if (mode != lastMode) {
+//       lastMode = mode;
+//       Serial.println("Mode updated: " + lastMode);
+//     }
+//   }
+
+//   // Audio (with timestamp uniqueness)
+//   String cmdVal = ""; int trackVal = 0; long tsVal = 0;
+//   if (Firebase.RTDB.getString(&fbdo, "/commands/audio/cmd")) cmdVal = fbdo.stringData();
+//   if (Firebase.RTDB.getInt(&fbdo, "/commands/audio/track")) trackVal = fbdo.intData();
+//   if (Firebase.RTDB.getInt(&fbdo, "/commands/audio/at")) tsVal = fbdo.intData();
+
+//   if (cmdVal.length() && trackVal > 0) {
+//     String key = cmdVal + ":" + trackVal + ":" + String(tsVal);
+//     if (key != lastAudioKey) {
+//       lastAudioKey = key;
+//       handleAudioCommand(cmdVal, trackVal);
+//     }
+//   }
+// }
+
+// // ------------------ SENSORS ------------------
+// void handleSensors() {
+//   static bool stableIRState = HIGH;
+//   static unsigned long lastDebounceTimeIR = 0;
+//   bool irReading = digitalRead(IR_BUTTON_PIN);
+//   bool pirReading = digitalRead(PIR_PIN);
+//   bool combined = (irReading == LOW || pirReading == HIGH) ? HIGH : LOW;
+//   unsigned long now = millis();
+
+//   // debounce IR
+//   if (irReading != stableIRState) {
+//     lastDebounceTimeIR = now;
+//     stableIRState = irReading;
+//   }
+//   if (now - lastDebounceTimeIR < DEBOUNCE_MS) return;
+
+//   // motion detected
+//   if (lastMotionState == LOW && combined == HIGH) {
+//     if (now - lastMotionEventMs > MOTION_GUARD_MS) {
+//       if (inVisit && (now - presenceStartMs < 20000UL)) {
+//         lastMotionEventMs = now;
+//         Serial.println("⚠️ Motion ignored (same visit)");
+//         return;
+//       }
+
+//       pushEventToDB("motion", "detected", "motion");
+//       Serial.println("📡 Motion detected → visit started");
+//       logOLED("Motion detected");
+
+//       inVisit = true;
+//       presenceStartMs = now;
+//       warningPlayedForVisit = false;
+//       playedTrack1ThisVisit = false;
+
+//       if (lastMode == "auto") {
+//         Serial.println("Mode=auto → play Track1 + schedule followup");
+//         if (!playedTrack1ThisVisit) {
+//           playTrack(1, trackDuration(1));
+//           playedTrack1ThisVisit = true;
+//         }
+//         if (!autoSeqScheduled) {
+//           scheduleAutoSequence(2, trackDuration(1) + 300);
+//           pushEventToDB("system", "auto_sequence_started", "auto");
+//         }
+//       } else {
+//         Serial.println("Mode=manual → play Track1 only");
+//         if (!playedTrack1ThisVisit) {
+//           playTrack(1, trackDuration(1));
+//           playedTrack1ThisVisit = true;
+//         }
+//         pushEventToDB("system", "manual_visit_started", "manual");
+//       }
+//       lastMotionEventMs = now;
+//     }
+//   }
+
+//   // motion ended
+//   if (lastMotionState == HIGH && combined == LOW) {
+//     if (now - lastMotionEventMs > MOTION_GUARD_MS) {
+//       pushEventToDB("motion", "ended", "motion");
+//       Serial.println("🏁 Motion ended → visit finished");
+//       logOLED("Motion ended");
+
+//       inVisit = false;
+//       presenceStartMs = 0;
+//       warningPlayedForVisit = false;
+//       autoSeqScheduled = false;
+//       playedTrack1ThisVisit = false;
+//       lastMotionEventMs = now;
+//     }
+//   }
+
+//   lastMotionState = combined;
+// }
+
+// // ------------------ INIT ------------------
+// void connectWiFiNonBlocking() {
+//   if (WiFi.status() == WL_CONNECTED) return;
+//   WiFi.mode(WIFI_STA); WiFi.setSleep(false);
+//   WiFi.begin(WIFI_SSID, WIFI_PASS);
+//   Serial.println("Connecting WiFi...");
+// }
+
+// void initNTP() {
+//   configTime(TZ_OFFSET_SECONDS, 0, "pool.ntp.org", "time.nist.gov", "time.google.com");
+// }
+
+// void initFirebase() {
+//   config.api_key = API_KEY;
+//   config.database_url = DATABASE_URL;
+//   config.signer.test_mode = true;
+//   Firebase.begin(&config, &auth);
+//   Firebase.reconnectWiFi(true);
+//   Firebase.RTDB.setString(&fbdo, "/health/last_boot", nowTimestamp());
+//   Firebase.RTDB.setInt(&fbdo, "/health/heartbeat", nowEpochMs());
+//   Firebase.RTDB.setString(&fbdo, "/status/conductor", "Online");
+//   pushEventToDB("system", "boot", "esp32");
+// }
+
+// // ------------------ SETUP ------------------
+// void setup() {
+//   Serial.begin(115200);
+//   pinMode(IR_BUTTON_PIN, INPUT_PULLUP);
+//   pinMode(PIR_PIN, INPUT);
+//   pinMode(LED_PIN, OUTPUT);
+
+//   Wire.begin(21, 22);
+//   display.begin(); display.clearBuffer(); display.sendBuffer();
+
+//   mySerial.begin(9600, SERIAL_8N1, 16, 17);
+//   if (!myDFPlayer.begin(mySerial, true, true)) {
+//     Serial.println("DFPlayer init failed!");
+//   }
+//   myDFPlayer.volume(30);
+
+//   connectWiFiNonBlocking();
+//   initNTP();
+//   initFirebase();
+
+//   if (Firebase.RTDB.getString(&fbdo, "/commands/mode"))
+//     lastMode = fbdo.stringData();
+//   else
+//     Firebase.RTDB.setString(&fbdo, "/commands/mode", "manual");
+// }
+
+// // ------------------ LOOP ------------------
+// void loop() {
+//   unsigned long now = millis();
+
+//   // WiFi auto-reconnect
+//   if (now - lastWiFiCheckMs > WIFI_RETRY_MS) {
+//     lastWiFiCheckMs = now;
+//     if (WiFi.status() != WL_CONNECTED) connectWiFiNonBlocking();
+//   }
+
+//   // heartbeat
+//   if (Firebase.ready() && WiFi.status() == WL_CONNECTED && now - lastHeartbeatMs > HEARTBEAT_MS) {
+//     lastHeartbeatMs = now;
+//     Firebase.RTDB.setInt(&fbdo, "/health/heartbeat", nowEpochMs());
+//     Firebase.RTDB.setString(&fbdo, "/status/conductor", "Online");
+//   }
+
+//   handleSensors();
+
+//   // poll commands
+//   if (now - lastCmdPollMs >= COMMAND_POLL_MS) {
+//     pollLedCommand();
+//     pollModeAndAudio();
+//     lastCmdPollMs = now;
+//   }
+
+//   // auto-sequence playback
+//   if (autoSeqScheduled && !audioPlaying && now >= autoSeqPlayAtMs) {
+//     autoSeqScheduled = false;
+//     playTrack(autoSeqTrackNumber, trackDuration(autoSeqTrackNumber));
+//     pushEventToDB("system", "auto_followup_played", "auto");
+//   }
+
+//   // audio end
+//   if (audioPlaying && now >= audioEndTime) {
+//     audioPlaying = false;
+//   }
+
+//   // linger warning
+//   if (inVisit && lastMode == "auto" && !warningPlayedForVisit && !audioPlaying &&
+//       (now - presenceStartMs >= 40000UL)) {
+//     playTrack(4, trackDuration(5));
+//     warningPlayedForVisit = true;
+//     pushEventToDB("system", "linger_warning_played", "auto");
+//   }
+
+//   yield(); // let WiFi/Firebase run
+// }
+
+
+
+// /******************************************************************************************
+//  * PURPOSE: Comprehensive industrial-grade ESP32 Smart Doorbell Code
+//  * AUTHOR: Leejin Woland (Arojinle Oyindamola)
+//  * USE: Teaching students embedded systems, IoT, Firebase integration, OLED, DFPlayer audio
+//  * LEVEL: Beginner to Advanced
+//  * FEATURES:
+//  *   - WiFi connection
+//  *   - Firebase Real-Time Database (RTDB) integration
+//  *   - OLED event logging
+//  *   - Motion detection with PIR sensor
+//  *   - IR button detection
+//  *   - Audio playback via DFPlayer Mini
+//  *   - Command polling (LED, Mode, Audio) from Firebase
+//  *   - Auto/manual mode with sequences
+//  * INDUSTRIAL CONNECTIONS:
+//  *   - Can control physical devices remotely via Firebase
+//  *   - Analogous to industrial security systems, smart home automation, offices, factories
+//  *   - Can be extended with web dashboards (JS/HTML) for live monitoring
+//  * EDUCATIONAL VALUE:
+//  *   - Line-by-line understanding of embedded C/C++
+//  *   - Integration of hardware, firmware, cloud, and front-end
+//  *   - Students learn debugging, optimization, real-time systems, and project deployment
+//  * BUSINESS/CAREER INSIGHTS:
+//  *   - Learning this enables embedded system consulting
+//  *   - Skills transferable to IoT, smart security, industrial automation
+//  *   - Foundation for firmware development, cloud-based control, and start-ups
+//  * CONNECTIONS:
+//  *   - Firebase (Backend) ↔ ESP32 (Firmware) ↔ OLED/DFPlayer (Hardware)
+//  *   - Web dashboards (JS/HTML) can send commands to Firebase, which ESP32 reads
+//  * WIRING NOTES:
+//  *   - ESP32 pins: RX/TX to DFPlayer, PIR to GPIO 4, IR to GPIO 15, LED to GPIO 2
+//  *   - OLED: SDA/SCL (21/22 by Wire)
+//  *   - Ensure proper 5V/3.3V logic levels
+//  ******************************************************************************************/
+
+// // ------------------ LIBRARY IMPORTS ------------------
+// // WiFi library: connects ESP32 to internet
+// #include <WiFi.h> // Essential for WiFi connectivity, industrial IoT devices always need networking
+
+// // Firebase ESP client library: for Firebase RTDB integration
+// #include <Firebase_ESP_Client.h> // Manages all communication with Firebase, crucial for cloud IoT
+
+// // Helper libraries for Firebase authentication and RTDB JSON handling
+// #include "addons/TokenHelper.h"
+// #include "addons/RTDBHelper.h" // Simplifies pushing JSON data and handling Firebase tokens
+
+// // Wire library: I2C communication for OLED
+// #include <Wire.h> // Industrial devices often communicate with sensors/displays over I2C
+
+// // OLED library for graphics display
+// #include <U8g2lib.h> // For text and graphics display, crucial for debugging and user interface
+
+// // DFPlayer Mini library for audio playback
+// #include <DFRobotDFPlayerMini.h> // Plays audio tracks for notifications, industrial/office alarms
+
+// // ------------------ HARDWARE DEFINITIONS ------------------
+// // Define a hardware serial port for DFPlayer communication
+// HardwareSerial mySerial(2);   // RX=16, TX=17, hardware serial allows reliable high-speed comms
+
+// // DFPlayer Mini object
+// DFRobotDFPlayerMini myDFPlayer; // Controls MP3 playback
+
+// // OLED display object using hardware I2C pins
+// U8G2_SH1106_128X64_NONAME_F_HW_I2C display(U8G2_R0, U8X8_PIN_NONE); 
+// // R0: rotation, F_HW_I2C: hardware I2C
+
+// // ------------------ WIFI + FIREBASE CONFIG ------------------
+// // WiFi credentials (replace with your network)
+// static const char* WIFI_SSID = "testwifi";
+// static const char* WIFI_PASS = "00000YCT";
+
+// // Firebase project API key and database URL
+// #define API_KEY      "AIzaSyCjtLwMkP0uh9Vsw454W9aO5CejbzA87yg"
+// #define DATABASE_URL "doorbell-test-6e9a5-default-rtdb.firebaseio.com"
+// // Industrial relevance: Firebase acts as centralized IoT control server
+
+// // Timezone offset in seconds (GMT+1)
+// #define TZ_OFFSET_SECONDS 3600 // Needed for timestamp logging and events
+
+// // Firebase objects for communication
+// FirebaseData fbdo; // Holds data during reads/writes
+// FirebaseAuth auth; // Authentication handler
+// FirebaseConfig config; // Configuration object for API key and database URL
+
+// // ------------------ PINS ------------------
+// // Define GPIO pins for sensors and outputs
+// #define IR_BUTTON_PIN 15 // IR push button (manual doorbell)
+// #define PIR_PIN       4  // Motion sensor
+// #define LED_PIN       2  // Status LED (can represent system state)
+
+// // ------------------ TIMING CONSTANTS ------------------
+// // Debounce delay for button press in milliseconds
+// #define DEBOUNCE_MS        40UL // Dos: Use debouncing to avoid false triggers
+
+// // Motion guard time: prevent multiple triggers in short interval
+// #define MOTION_GUARD_MS    500UL // Industrial systems require anti-spam logic
+
+// // Polling intervals for commands
+// //#define COMMAND_POLL_MS    500UL
+// #define COMMAND_POLL_MS    100UL // Faster polling improves responsiveness
+
+// // Heartbeat interval for system health check
+// #define HEARTBEAT_MS       10000UL
+
+// // WiFi reconnect interval
+// #define WIFI_RETRY_MS      5000UL
+
+// // DFPlayer guard time: prevent immediate replay
+// #define DFPLAYER_GUARD_MS  50UL
+
+// // ------------------ STATE VARIABLES ------------------
+// // Motion sensor state
+// bool lastMotionState = LOW; 
+// unsigned long lastMotionEventMs = 0; // Last motion detection time
+// unsigned long lastCmdPollMs = 0; // Last time commands were polled
+// unsigned long lastHeartbeatMs = 0; // Last heartbeat sent to Firebase
+// unsigned long lastWiFiCheckMs = 0; // Last WiFi reconnect attempt
+
+// // Visit tracking for auto/manual logic
+// unsigned long presenceStartMs = 0;
+// bool inVisit = false;
+// bool warningPlayedForVisit = false;
+// bool playedTrack1ThisVisit = false;
+
+// // Auto sequence variables
+// bool autoSeqScheduled = false;
+// unsigned long autoSeqPlayAtMs = 0;
+// int autoSeqTrackNumber = 0;
+
+// // Audio playback state
+// bool audioPlaying = false;
+// unsigned long audioEndTime = 0;
+
+// // Mode and last audio key tracking
+// String lastMode = "manual"; // "manual" or "auto" mode
+// String lastAudioKey = "";   // Ensures unique audio commands
+
+// // ------------------ OLED LOGGING ------------------
+// #define OLED_LOG_LINES 5
+// char oledLog[OLED_LOG_LINES][32]; // Circular buffer for logs
+// int oledLogIndex = 0; // Current line to write
+
+// // Function: update OLED display
+// void updateOLED() {
+//   display.clearBuffer(); // Clear previous display
+//   display.setFont(u8g2_font_6x12_tf); // Set readable font
+//   display.drawStr(0, 12, "Event Log:"); // Title
+//   for (int i = 0; i < OLED_LOG_LINES; i++) {
+//     int idx = (oledLogIndex + i) % OLED_LOG_LINES; // Circular buffer
+//     if (strlen(oledLog[idx]) > 0)
+//       display.drawStr(0, 24 + i * 12, oledLog[idx]);
+//   }
+//   display.sendBuffer(); // Push buffer to display
+// }
+
+// // Function: log message to OLED
+// void logOLED(const char* msg) {
+//   strncpy(oledLog[oledLogIndex], msg, sizeof(oledLog[oledLogIndex]) - 1);
+//   oledLog[oledLogIndex][sizeof(oledLog[oledLogIndex]) - 1] = '\0';
+//   oledLogIndex = (oledLogIndex + 1) % OLED_LOG_LINES;
+//   updateOLED(); // Update display with new message
+// }
+
+// // ------------------ TIME HELPERS ------------------
+// // Function: get current timestamp string
+// String nowTimestamp() {
+//   struct tm ti;
+//   if (getLocalTime(&ti)) { // Dos: Always check if time sync is successful
+//     char buf[24];
+//     strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &ti);
+//     return String(buf);
+//   }
+//   return "unknown"; // Don't panic if time fails
+// }
+
+// // Function: get epoch milliseconds
+// int64_t nowEpochMs() {
+//   time_t s = time(nullptr);
+//   if (s <= 0) return millis(); // Fallback if NTP fails
+//   return (int64_t)s * 1000LL;
+// }
+
+// // ------------------ DATABASE FUNCTIONS ------------------
+// // Function: push event to Firebase
+// void pushEventToDB(const char* sensor, const char* event, const char* origin) {
+//   if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) return; // Don't fail silently
+//   FirebaseJson json;
+//   json.set("sensor", sensor);
+//   json.set("event", event);
+//   json.set("time", nowTimestamp().c_str());
+//   Firebase.RTDB.pushJSON(&fbdo, "/events", &json); // Push JSON object
+//   char b[64]; snprintf(b, sizeof(b), "%s:%s", sensor, event);
+//   logOLED(b); // Update OLED
+// }
+
+// // ------------------ AUDIO FUNCTIONS ------------------
+// // Function: play track with duration
+// void playTrack(int track, unsigned long durationMs) {
+//   if (track <= 0 || audioPlaying) return; // Dos: Avoid playing invalid tracks
+//   static unsigned long lastStopMs = 0;
+//   if (millis() - lastStopMs < DFPLAYER_GUARD_MS) return; // Guard against rapid retriggers
+//   myDFPlayer.stop();
+//   lastStopMs = millis();
+//   myDFPlayer.play(track); // Play audio track
+//   audioPlaying = true;
+//   audioEndTime = millis() + durationMs; // Calculate stop time
+//   // Serial.printf("▶ Played track %d\n", track); // Commented for production
+// }
+
+// // Function: get track duration (ms)
+// unsigned long trackDuration(int track) {
+//   switch (track) {
+//     case 1: return 4000UL; // Track 1 ~4s
+//     case 2: return 3000UL; // Track 2 ~3s
+//     case 5: return 5000UL; // Warning ~5s
+//     default: return 3000UL;  // Default safe duration
+//   }
+// }
+
+// // Schedule auto sequence after delay
+// void scheduleAutoSequence(int track, unsigned long delayMs) {
+//   autoSeqScheduled = true;
+//   autoSeqPlayAtMs = millis() + delayMs;
+//   autoSeqTrackNumber = track;
+// }
+
+// // Handle audio command
+// void handleAudioCommand(const String &cmd, int track) {
+//   if (track <= 0) return; // Ignore invalid tracks
+//   autoSeqScheduled = false; // Cancel auto if manual
+//   if (!audioPlaying) {
+//     playTrack(track, trackDuration(track));
+//     //pushEventToDB("audio_cmd", cmd.c_str(), "web"); // Log event
+//   }
+// }
+
+// // ------------------ COMMAND POLLING ------------------
+// void pollLedCommand() {
+//   static String lastCmd = "";
+//   if (!Firebase.RTDB.getString(&fbdo, "/commands/led")) return;
+//   String cmd = fbdo.stringData();
+//   if (cmd == lastCmd) return;
+//   lastCmd = cmd;
+//   if (cmd == "ON") digitalWrite(LED_PIN, HIGH);
+//   else if (cmd == "OFF") digitalWrite(LED_PIN, LOW);
+// }
+
+// void pollModeAndAudio() {
+//   // Mode
+//   if (Firebase.RTDB.getString(&fbdo, "/commands/mode")) {
+//     String mode = fbdo.stringData();
+//     if (mode != lastMode) lastMode = mode;
+//   }
+//   // Audio commands
+//   String cmdVal = ""; int trackVal = 0; long tsVal = 0;
+//   if (Firebase.RTDB.getString(&fbdo, "/commands/audio/cmd")) cmdVal = fbdo.stringData();
+//   if (Firebase.RTDB.getInt(&fbdo, "/commands/audio/track")) trackVal = fbdo.intData();
+//   if (Firebase.RTDB.getInt(&fbdo, "/commands/audio/at")) tsVal = fbdo.intData();
+//   if (cmdVal.length() && trackVal > 0) {
+//     String key = cmdVal + ":" + trackVal + ":" + String(tsVal);
+//     if (key != lastAudioKey) {
+//       lastAudioKey = key;
+//       handleAudioCommand(cmdVal, trackVal);
+//     }
+//   }
+// }
+
+// // // ------------------ SENSOR HANDLING ------------------
+// // void handleSensors() {
+// //   static bool stableIRState = HIGH;
+// //   static unsigned long lastDebounceTimeIR = 0;
+// //   bool irReading = digitalRead(IR_BUTTON_PIN);
+// //   bool pirReading = digitalRead(PIR_PIN);
+// //   bool combined = (irReading == LOW || pirReading == HIGH) ? HIGH : LOW;
+// //   unsigned long now = millis();
+
+// //   // Debounce IR button
+// //   if (irReading != stableIRState) {
+// //     lastDebounceTimeIR = now;
+// //     stableIRState = irReading;
+// //   }
+// //   if (now - lastDebounceTimeIR < DEBOUNCE_MS) return;
+
+// //   // Motion detected
+// //   if (lastMotionState == LOW && combined == HIGH) {
+// //     if (now - lastMotionEventMs > MOTION_GUARD_MS) {
+// //       if (inVisit && (now - presenceStartMs < 20000UL)) { lastMotionEventMs = now; return; }
+// //       pushEventToDB("motion", "detected", "motion");
+// //       logOLED("Motion detected");
+// //       inVisit = true; presenceStartMs = now; warningPlayedForVisit = false; playedTrack1ThisVisit = false;
+
+// //       if (lastMode == "auto") {
+// //         if (!playedTrack1ThisVisit) { playTrack(1, trackDuration(1)); playedTrack1ThisVisit = true; }
+// //         if (!autoSeqScheduled) { scheduleAutoSequence(2, trackDuration(1)+300); pushEventToDB("system", "auto_sequence_started", "auto"); }
+// //       } else {
+// //         if (!playedTrack1ThisVisit) { playTrack(1, trackDuration(1)); playedTrack1ThisVisit = true; }
+// //         pushEventToDB("system", "manual_visit_started", "manual");
+// //       }
+// //       lastMotionEventMs = now;
+// //     }
+// //   }
+
+// //   // Motion ended
+// //   if (lastMotionState == HIGH && combined == LOW) {
+// //     if (now - lastMotionEventMs > MOTION_GUARD_MS) {
+// //       pushEventToDB("motion", "ended", "motion");
+// //       logOLED("Motion ended");
+// //       inVisit=false; presenceStartMs=0; warningPlayedForVisit=false; autoSeqScheduled=false; playedTrack1ThisVisit=false; lastMotionEventMs=now;
+// //     }
+// //   }
+// //   lastMotionState = combined;
+// // }
+
+
+
+// // // ------------------ SENSOR HANDLING ------------------
+// // void handleSensors() {
+// //   static unsigned long lastDebounceTimeIR = 0;
+// //   static bool stableIRReading = HIGH;   // for IR raw signal
+// //   unsigned long now = millis();
+
+// //   // Raw readings
+// //   bool irRaw  = digitalRead(IR_BUTTON_PIN); // LOW = detected
+// //   bool pirRaw = digitalRead(PIR_PIN);       // HIGH = detected
+
+// //   // Debounce IR only
+// //   if (irRaw != stableIRReading) {
+// //     lastDebounceTimeIR = now;
+// //     stableIRReading = irRaw;
+// //   }
+// //   if (now - lastDebounceTimeIR < DEBOUNCE_MS) return;
+
+// //   // Normalize signals → true means "detected"
+// //   bool irDetected  = (irRaw == LOW);
+// //   bool pirDetected = (pirRaw == HIGH);
+
+// //   // Unified combined signal
+// //   bool combined = (irDetected || pirDetected);
+
+// //   // ---- Motion detected (rising edge) ----
+// //   if (lastMotionState == LOW && combined == HIGH) {
+// //     if (now - lastMotionEventMs > MOTION_GUARD_MS) {
+// //       if (inVisit && (now - presenceStartMs < 20000UL)) { 
+// //         lastMotionEventMs = now; 
+// //         return; 
+// //       }
+// //       pushEventToDB("motion", "detected", "motion");
+// //       logOLED("Motion detected");
+
+// //       inVisit = true;
+// //       presenceStartMs = now;
+// //       warningPlayedForVisit = false;
+// //       playedTrack1ThisVisit = false;
+
+// //       if (lastMode == "auto") {
+// //         if (!playedTrack1ThisVisit) { 
+// //           playTrack(1, trackDuration(1)); 
+// //           playedTrack1ThisVisit = true; 
+// //         }
+// //         if (!autoSeqScheduled) { 
+// //           scheduleAutoSequence(2, trackDuration(1) + 300); 
+// //           pushEventToDB("system", "auto_sequence_started", "auto"); 
+// //         }
+// //       } else {
+// //         if (!playedTrack1ThisVisit) { 
+// //           playTrack(1, trackDuration(1)); 
+// //           playedTrack1ThisVisit = true; 
+// //         }
+// //         pushEventToDB("system", "manual_visit_started", "manual");
+// //       }
+// //       lastMotionEventMs = now;
+// //     }
+// //   }
+
+// //   // ---- Motion ended (falling edge) ----
+// //   if (lastMotionState == HIGH && combined == LOW) {
+// //     if (now - lastMotionEventMs > MOTION_GUARD_MS) {
+// //       pushEventToDB("motion", "ended", "motion");
+// //       logOLED("Motion ended");
+
+// //       inVisit = false;
+// //       presenceStartMs = 0;
+// //       warningPlayedForVisit = false;
+// //       autoSeqScheduled = false;
+// //       playedTrack1ThisVisit = false;
+// //       lastMotionEventMs = now;
+// //     }
+// //   }
+
+// //   // Update state
+// //   lastMotionState = combined;
+// // }
+
+
+
+
+// // ------------------ SENSOR HANDLING (PIR only) ------------------
+// void handleSensors() {
+//   bool pirReading = digitalRead(PIR_PIN);   // HIGH when motion detected
+//   unsigned long now = millis();
+
+//   // Motion detected
+//   if (lastMotionState == LOW && pirReading == HIGH) {
+//     if (now - lastMotionEventMs > MOTION_GUARD_MS) {
+//       if (inVisit && (now - presenceStartMs < 20000UL)) {
+//         lastMotionEventMs = now;
+//         return;
+//       }
+
+//       pushEventToDB("motion", "detected", "motion");
+//       logOLED("Motion detected");
+
+//       inVisit = true;
+//       presenceStartMs = now;
+//       warningPlayedForVisit = false;
+//       playedTrack1ThisVisit = false;
+
+//       if (lastMode == "auto") {
+//         if (!playedTrack1ThisVisit) {
+//           playTrack(1, trackDuration(1));
+//           playedTrack1ThisVisit = true;
+//         }
+//         if (!autoSeqScheduled) {
+//           scheduleAutoSequence(2, trackDuration(1) + 300);
+//           //pushEventToDB("system", "auto_sequence_started", "auto"); push to dashboard
+//         }
+//       } else {
+//         if (!playedTrack1ThisVisit) {
+//           playTrack(1, trackDuration(1));
+//           playedTrack1ThisVisit = true;
+//         }
+//         //pushEventToDB("system", "manual_visit_started", "manual");
+//       }
+//       lastMotionEventMs = now;
+//     }
+//   }
+
+//   // Motion ended
+//   if (lastMotionState == HIGH && pirReading == LOW) {
+//     if (now - lastMotionEventMs > MOTION_GUARD_MS) {
+//       pushEventToDB("motion", "ended", "motion");
+//       logOLED("Motion ended");
+
+//       inVisit = false;
+//       presenceStartMs = 0;
+//       warningPlayedForVisit = false;
+//       autoSeqScheduled = false;
+//       playedTrack1ThisVisit = false;
+//       lastMotionEventMs = now;
+//     }
+//   }
+
+//   // Update state
+//   lastMotionState = pirReading;
+// }
+
+
+
+// // ------------------ INIT FUNCTIONS ------------------
+// void connectWiFiNonBlocking() {
+//   if (WiFi.status() == WL_CONNECTED) return;
+//   WiFi.mode(WIFI_STA); WiFi.setSleep(false);
+//   WiFi.begin(WIFI_SSID, WIFI_PASS);
+// }
+
+// void initNTP() {
+//   configTime(TZ_OFFSET_SECONDS,0,"pool.ntp.org","time.nist.gov","time.google.com");
+// }
+
+// void initFirebase() {
+//   config.api_key = API_KEY;
+//   config.database_url = DATABASE_URL;
+//   config.signer.test_mode = true;
+//   Firebase.begin(&config,&auth);
+//   Firebase.reconnectWiFi(true);
+//   Firebase.RTDB.setString(&fbdo,"/health/last_boot",nowTimestamp());
+//   Firebase.RTDB.setInt(&fbdo,"/health/heartbeat",nowEpochMs());
+//   Firebase.RTDB.setString(&fbdo,"/status/conductor","Online");
+//   pushEventToDB("system","boot","esp32");
+// }
+
+// // ------------------ SETUP ------------------
+// void setup() {
+//   Serial.begin(115200); // Debug serial, comment in production
+//   pinMode(IR_BUTTON_PIN, INPUT_PULLUP);
+//   pinMode(PIR_PIN, INPUT);
+//   pinMode(LED_PIN, OUTPUT);
+
+//   Wire.begin(21,22);
+//   display.begin(); display.clearBuffer(); display.sendBuffer();
+
+//   mySerial.begin(9600,SERIAL_8N1,16,17);
+//   if(!myDFPlayer.begin(mySerial,true,true)){}
+//   myDFPlayer.volume(30);
+
+//   connectWiFiNonBlocking();
+//   initNTP();
+//   initFirebase();
+
+//   if(Firebase.RTDB.getString(&fbdo,"/commands/mode")) lastMode = fbdo.stringData();
+//   else Firebase.RTDB.setString(&fbdo,"/commands/mode","manual");
+// }
+
+// // ------------------ LOOP ------------------
+// void loop() {
+//   unsigned long now=millis();
+//   if(now-lastWiFiCheckMs>WIFI_RETRY_MS){lastWiFiCheckMs=now;if(WiFi.status()!=WL_CONNECTED)connectWiFiNonBlocking();}
+//   if(Firebase.ready()&&WiFi.status()==WL_CONNECTED&&now-lastHeartbeatMs>HEARTBEAT_MS){lastHeartbeatMs=now;Firebase.RTDB.setInt(&fbdo,"/health/heartbeat",nowEpochMs());Firebase.RTDB.setString(&fbdo,"/status/conductor","Online");}
+
+//   handleSensors();
+
+//   if(now-lastCmdPollMs>=COMMAND_POLL_MS){pollLedCommand();pollModeAndAudio();lastCmdPollMs=now;}
+
+//   if(autoSeqScheduled&&!audioPlaying&&now>=autoSeqPlayAtMs){autoSeqScheduled=false;playTrack(autoSeqTrackNumber,trackDuration(autoSeqTrackNumber));//pushEventToDB("system","auto_followup_played","auto");
+//   }
+
+//   if(audioPlaying&&now>=audioEndTime) audioPlaying=false;
+
+//   if(inVisit&&lastMode=="auto"&&!warningPlayedForVisit&&!audioPlaying&&(now-presenceStartMs>=40000UL)){playTrack(4,trackDuration(5));warningPlayedForVisit=true;
+//   pushEventToDB("system","linger_warning_played","auto");
+//   }
+
+//   yield();
+// } 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/******************************************************************************************
+ * PURPOSE: Comprehensive industrial-grade ESP32 Smart Doorbell Code
+ * AUTHOR: Leejin Woland (Arojinle Oyindamola)
+ * USE: Teaching students embedded systems, IoT, Firebase integration, OLED, DFPlayer audio
+ * LEVEL: Beginner to Advanced
+ ******************************************************************************************/
+
+// ------------------ LIBRARY IMPORTS ------------------
+#include <WiFi.h>
+#include <Firebase_ESP_Client.h>
+#include "addons/TokenHelper.h"
+#include "addons/RTDBHelper.h"
+#include <Wire.h>
+#include <U8g2lib.h>
+#include <DFRobotDFPlayerMini.h>
+
+// ------------------ HARDWARE DEFINITIONS ------------------
+HardwareSerial mySerial(2);   // RX=16, TX=17
+DFRobotDFPlayerMini myDFPlayer;
+U8G2_SH1106_128X64_NONAME_F_HW_I2C display(U8G2_R0, U8X8_PIN_NONE);
+
+// ------------------ WIFI + FIREBASE CONFIG ------------------
+static const char* WIFI_SSID = "testwifi";
+static const char* WIFI_PASS = "00000YCT";
+
+#define API_KEY      "AIzaSyCjtLwMkP0uh9Vsw454W9aO5CejbzA87yg"
+#define DATABASE_URL "doorbell-test-6e9a5-default-rtdb.firebaseio.com"
+#define TZ_OFFSET_SECONDS 3600
+
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+// ------------------ PINS ------------------
+#define PIR_PIN       4
+#define LED_PIN       2
+
+// ------------------ TIMING CONSTANTS ------------------
+#define MOTION_GUARD_MS    500UL
+#define COMMAND_POLL_MS    100UL
+#define HEARTBEAT_MS       10000UL
+#define WIFI_RETRY_MS      5000UL
+#define DFPLAYER_GUARD_MS  50UL
+
+// ------------------ STATE VARIABLES ------------------
+bool lastMotionState = LOW;
+unsigned long lastMotionEventMs = 0;
+unsigned long lastCmdPollMs = 0;
+unsigned long lastHeartbeatMs = 0;
+unsigned long lastWiFiCheckMs = 0;
+
+unsigned long presenceStartMs = 0;
+bool inVisit = false;
+bool warningPlayedForVisit = false;
+bool playedTrack1ThisVisit = false;
+
+bool autoSeqScheduled = false;
+unsigned long autoSeqPlayAtMs = 0;
+int autoSeqTrackNumber = 0;
+
+bool audioPlaying = false;
+unsigned long audioEndTime = 0;
+
+String lastMode = "manual";
+String lastAudioKey = "";
+
+// ------------------ OLED LOGGING ------------------
+#define OLED_LOG_LINES 5
+char oledLog[OLED_LOG_LINES][32];
+int oledLogIndex = 0;
+
+void updateOLED() {
+  display.clearBuffer();
+  display.setFont(u8g2_font_6x12_tf);
+  display.drawStr(0, 12, "Event Log:");
+  for (int i = 0; i < OLED_LOG_LINES; i++) {
+    int idx = (oledLogIndex + i) % OLED_LOG_LINES;
+    if (strlen(oledLog[idx]) > 0)
+      display.drawStr(0, 24 + i * 12, oledLog[idx]);
+  }
+  display.sendBuffer();
+}
+
+void logOLED(const char* msg) {
+  strncpy(oledLog[oledLogIndex], msg, sizeof(oledLog[oledLogIndex]) - 1);
+  oledLog[oledLogIndex][sizeof(oledLog[oledLogIndex]) - 1] = '\0';
+  oledLogIndex = (oledLogIndex + 1) % OLED_LOG_LINES;
+  updateOLED();
+}
+
+// ------------------ TIME HELPERS ------------------
+String nowTimestamp() {
+  struct tm ti;
+  if (getLocalTime(&ti)) {
+    char buf[24];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &ti);
+    return String(buf);
+  }
+  return "unknown";
+}
+
+int64_t nowEpochMs() {
+  time_t s = time(nullptr);
+  if (s <= 0) return millis();
+  return (int64_t)s * 1000LL;
+}
+
+// ------------------ DATABASE FUNCTIONS ------------------
+void pushEventToDB(const char* sensor, const char* event, const char* origin) {
+  if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) return;
+  FirebaseJson json;
+  json.set("sensor", sensor);
+  json.set("event", event);
+  json.set("time", nowTimestamp().c_str());
+  Firebase.RTDB.pushJSON(&fbdo, "/events", &json);
+  char b[64];
+  snprintf(b, sizeof(b), "%s:%s", sensor, event);
+  logOLED(b);
+}
+
+// ------------------ AUDIO FUNCTIONS ------------------
+void playTrack(int track, unsigned long durationMs) {
+  if (track <= 0 || audioPlaying) return;
+  static unsigned long lastStopMs = 0;
+  if (millis() - lastStopMs < DFPLAYER_GUARD_MS) return;
+  myDFPlayer.stop();
+  lastStopMs = millis();
+  myDFPlayer.play(track);
+  audioPlaying = true;
+  audioEndTime = millis() + durationMs;
+}
+
+unsigned long trackDuration(int track) {
+  switch (track) {
+    case 1: return 4000UL;
+    case 2: return 3000UL;
+    case 5: return 5000UL;
+    default: return 3000UL;
+  }
+}
+
+void scheduleAutoSequence(int track, unsigned long delayMs) {
+  autoSeqScheduled = true;
+  autoSeqPlayAtMs = millis() + delayMs;
+  autoSeqTrackNumber = track;
+}
+
+void handleAudioCommand(const String &cmd, int track) {
+  if (track <= 0) return;
+  autoSeqScheduled = false;
+  if (!audioPlaying) {
+    playTrack(track, trackDuration(track));
+  }
+}
+
+// ------------------ COMMAND POLLING ------------------
+void pollLedCommand() {
+  static String lastCmd = "";
+  if (!Firebase.RTDB.getString(&fbdo, "/commands/led")) return;
+  String cmd = fbdo.stringData();
+  if (cmd == lastCmd) return;
+  lastCmd = cmd;
+  if (cmd == "ON") digitalWrite(LED_PIN, HIGH);
+  else if (cmd == "OFF") digitalWrite(LED_PIN, LOW);
+}
+
+void pollModeAndAudio() {
+  if (Firebase.RTDB.getString(&fbdo, "/commands/mode")) {
+    String mode = fbdo.stringData();
+    if (mode != lastMode) lastMode = mode;
+  }
+  String cmdVal = ""; int trackVal = 0; long tsVal = 0;
+  if (Firebase.RTDB.getString(&fbdo, "/commands/audio/cmd")) cmdVal = fbdo.stringData();
+  if (Firebase.RTDB.getInt(&fbdo, "/commands/audio/track")) trackVal = fbdo.intData();
+  if (Firebase.RTDB.getInt(&fbdo, "/commands/audio/at")) tsVal = fbdo.intData();
+  if (cmdVal.length() && trackVal > 0) {
+    String key = cmdVal + ":" + trackVal + ":" + String(tsVal);
+    if (key != lastAudioKey) {
+      lastAudioKey = key;
+      handleAudioCommand(cmdVal, trackVal);
+    }
+  }
+}
+
+// ------------------ SENSOR HANDLING (PIR only) ------------------
+void handleSensors() {
+  bool pirReading = digitalRead(PIR_PIN);
+  unsigned long now = millis();
+
+  if (lastMotionState == LOW && pirReading == HIGH) {
+    if (now - lastMotionEventMs > MOTION_GUARD_MS) {
+      if (inVisit && (now - presenceStartMs < 20000UL)) {
+        lastMotionEventMs = now;
+        return;
+      }
+      pushEventToDB("motion", "detected", "motion");
+      logOLED("Motion detected");
+
+      inVisit = true;
+      presenceStartMs = now;
+      warningPlayedForVisit = false;
+      playedTrack1ThisVisit = false;
+
+      if (lastMode == "auto") {
+        if (!playedTrack1ThisVisit) {
+          playTrack(1, trackDuration(1));
+          playedTrack1ThisVisit = true;
+        }
+        if (!autoSeqScheduled) {
+          scheduleAutoSequence(2, trackDuration(1) + 300);
+        }
+      } else {
+        if (!playedTrack1ThisVisit) {
+          playTrack(1, trackDuration(1));
+          playedTrack1ThisVisit = true;
+        }
+      }
+      lastMotionEventMs = now;
+    }
+  }
+
+  if (lastMotionState == HIGH && pirReading == LOW) {
+    if (now - lastMotionEventMs > MOTION_GUARD_MS) {
+      pushEventToDB("motion", "ended", "motion");
+      logOLED("Motion ended");
+
+      inVisit = false;
+      presenceStartMs = 0;
+      warningPlayedForVisit = false;
+      autoSeqScheduled = false;
+      playedTrack1ThisVisit = false;
+      lastMotionEventMs = now;
+    }
+  }
+
+  lastMotionState = pirReading;
+}
+
+// ------------------ INIT FUNCTIONS ------------------
+void connectWiFiNonBlocking() {
+  if (WiFi.status() == WL_CONNECTED) return;
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+}
+
+void initNTP() {
+  configTime(TZ_OFFSET_SECONDS, 0, "pool.ntp.org", "time.nist.gov", "time.google.com");
+}
+
+void initFirebase() {
+  config.api_key = API_KEY;
+  config.database_url = DATABASE_URL;
+  config.signer.test_mode = true;
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+  Firebase.RTDB.setString(&fbdo, "/health/last_boot", nowTimestamp());
+  Firebase.RTDB.setInt(&fbdo, "/health/heartbeat", nowEpochMs());
+  Firebase.RTDB.setString(&fbdo, "/status/conductor", "Online");
+  pushEventToDB("system", "boot", "esp32");
+}
+
+// ------------------ SETUP ------------------
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIR_PIN, INPUT);
+  pinMode(LED_PIN, OUTPUT);
+
+  Wire.begin(21, 22);
+  display.begin();
+  display.clearBuffer();
+  display.sendBuffer();
+
+  mySerial.begin(9600, SERIAL_8N1, 16, 17);
+  if (!myDFPlayer.begin(mySerial, true, true)) {}
+  myDFPlayer.volume(30);
+
+  connectWiFiNonBlocking();
+  initNTP();
+  initFirebase();
+
+  if (Firebase.RTDB.getString(&fbdo, "/commands/mode"))
+    lastMode = fbdo.stringData();
+  else
+    Firebase.RTDB.setString(&fbdo, "/commands/mode", "manual");
+}
+
+// ------------------ LOOP ------------------
+void loop() {
+  unsigned long now = millis();
+
+  if (now - lastWiFiCheckMs > WIFI_RETRY_MS) {
+    lastWiFiCheckMs = now;
+    if (WiFi.status() != WL_CONNECTED) connectWiFiNonBlocking();
+  }
+
+  if (Firebase.ready() && WiFi.status() == WL_CONNECTED && now - lastHeartbeatMs > HEARTBEAT_MS) {
+    lastHeartbeatMs = now;
+    Firebase.RTDB.setInt(&fbdo, "/health/heartbeat", nowEpochMs());
+    Firebase.RTDB.setString(&fbdo, "/status/conductor", "Online");
+  }
+
+  handleSensors();
+
+  if (now - lastCmdPollMs >= COMMAND_POLL_MS) {
+    pollLedCommand();
+    pollModeAndAudio();
+    lastCmdPollMs = now;
+  }
+
+  if (autoSeqScheduled && !audioPlaying && now >= autoSeqPlayAtMs) {
+    autoSeqScheduled = false;
+    playTrack(autoSeqTrackNumber, trackDuration(autoSeqTrackNumber));
+  }
+
+  if (audioPlaying && now >= audioEndTime) {
+    audioPlaying = false;
+  }
+
+  if (inVisit && lastMode == "auto" && !warningPlayedForVisit &&
+      !audioPlaying && (now - presenceStartMs >= 40000UL)) {
+    playTrack(4, trackDuration(5));
+    warningPlayedForVisit = true;
+    pushEventToDB("system","linger_warning_played","auto");
+  }
+
+  yield();
+}
+

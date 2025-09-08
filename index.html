@@ -1,0 +1,204 @@
+<!-- 🌍 Tell the browser we are using HTML5 -->
+<!DOCTYPE html>
+
+<!-- Root HTML tag, language is English -->
+<html lang="en">
+<head> <!-- Parent for metadata, title, CSS, scripts (not visible content) -->
+
+  <!-- Character set: UTF-8 (supports all languages & symbols) -->
+  <meta charset="UTF-8">
+
+  <!-- Page title shown in browser tab -->
+  <title>Dashboard - LeejinBotics</title>
+
+  <!-- External CSS file (child in <head>) to style the page -->
+  <link rel="stylesheet" href="css/style.css">
+</head>
+
+<body> <!-- 👀 Visible content of the page starts -->
+
+  <!-- Decorative ribbon (purely visual, hidden from screen readers) -->
+  <div class="pepsi-ribbon" aria-hidden="true"></div>
+
+  <!-- Layout wrapper containing navigation + main content -->
+  <div class="layout">
+
+    <!-- 📌 Sidebar Navigation -->
+    <aside class="nav" aria-label="Main navigation"> <!-- Parent nav -->
+      <h2>Navigation</h2>
+      <!-- Child links (nav items) -->
+      <a href="index.html">🏠 Dashboard</a>
+      <a href="about.html">ℹ️ About Us</a>
+      <a href="services.html">🛠 Services</a>
+      <a href="contact.html">📩 Contact</a>
+    </aside>
+
+    <!-- 📌 Main content area -->
+    <main class="main" role="main"> <!-- Parent for all dashboard UI -->
+
+      <!-- Page header (brand + system status + auth controls) -->
+      <header>
+        <!-- Brand block -->
+        <div class="brand">
+          <!-- Profile avatar -->
+          <div class="avatar">
+            <img id="avatar-img" src="profile.jpg" alt="Profile" />
+          </div>
+          <!-- Company/owner name + subtitles -->
+          <div class="title">
+            <h1 id="owner-name">LeejinBotics Technologies</h1>
+            <div class="stage-title">yourView</div>
+            <div class="sub">Real-time Events Dashboard</div>
+          </div>
+        </div>
+
+        <!-- System status pills (flexbox layout) -->
+        <div class="meta" style="display:flex;gap:10px;flex-wrap:wrap">
+          <span id="status-client" class="pill">
+            <span class="status-dot bad"></span> Client: —
+          </span>
+          <span id="status-firebase" class="pill">
+            <span class="status-dot bad"></span> RTDB: —
+          </span>
+          <span id="status-esp" class="pill">
+            <span class="status-dot bad"></span> Conductor: —
+          </span>
+          <span class="pill">Last boot: <strong id="last-boot">—</strong></span>
+        </div>
+
+        <!-- 🔥 User info + Logout button -->
+        <div class="auth-meta" style="margin-top:10px">
+          <span id="welcome" class="pill">Welcome, User</span>
+          <button id="logoutBtn" class="pill" style="background:red;color:white">
+            Logout
+          </button>
+        </div>
+      </header>
+
+      <!-- 📦 Card containing event table + filters -->
+      <div class="card">
+
+        <!-- Card header -->
+        <div class="card-header">
+          <!-- Profile uploader (avatar + name editing) -->
+          <div class="uploader" style="display:flex;align-items:center;gap:8px">
+            <button id="change-avatar-btn" class="pill" type="button">
+              🖼️ Change Profile
+            </button>
+            <!-- Hidden file input (triggered by button above) -->
+            <input id="avatar-input" type="file" accept="image/*" 
+                   style="position:absolute;left:-9999px;opacity:0" />
+            <!-- Editable name label -->
+            <label class="pill" title="Edit display name" style="gap:8px">
+              <span style="font-size:12px;color:var(--muted)">Name:</span>
+              <input id="name-input" type="text" placeholder="Enter display name" 
+                     style="background:transparent;border:none;outline:none;width:160px;color:#111;font-weight:600"/>
+            </label>
+          </div>
+
+          <!-- Event filter chips (like tabs) -->
+          <div class="chips" role="tablist" aria-label="Event filters">
+            <span class="chip" data-chip="all">All</span>
+            <span class="chip" data-chip="pir">D-0001</span>
+            <span class="chip" data-chip="button">D-0002</span>
+            <span class="chip" data-chip="system">System</span>
+            <!-- Export button -->
+            <button id="btn-export" class="btn-export" title="Export visible rows to CSV">
+              Export CSV
+            </button>
+          </div>
+        </div>
+
+        <!-- Controls bar -->
+        <div class="bar" role="region" aria-label="Controls">
+          <!-- Search box -->
+          <input id="search" class="search" 
+                 placeholder="Search by type, message, or origin…" 
+                 aria-label="Search events" />
+          <!-- Control buttons -->
+          <div class="controls">
+            <span id="led-state" class="pill">LED: (unknown)</span>
+            <button id="btn-on" class="btn-on" type="button">Command 1</button>
+            <button id="btn-off" class="btn-off" type="button">Command 0</button>
+          </div>
+        </div>
+
+        <!-- 🔥 New section: toggle + audio response buttons -->
+        <div class="controls" 
+             style="margin-top:12px;display:flex;flex-wrap:wrap;gap:12px;align-items:center">
+          
+          <!-- Auto/Manual toggle switch -->
+          <label class="pill" style="display:flex;align-items:center;gap:8px">
+            Mode:
+            <label class="switch">
+              <input id="modeToggle" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+            <span id="modeText">manual</span>
+          </label>
+
+          <!-- Audio command buttons -->
+          <button id="btnC1" class="pill">C1: G</button>
+          <button id="btnC2" class="pill">C2: Y</button>
+          <button id="btnC3" class="pill">C3: N</button>
+          <button id="btnC4" class="pill">C4: W</button>
+        </div>
+
+        <!-- Event table -->
+        <div class="table-wrap" id="events" aria-live="polite">
+          <table>
+            <thead>
+              <tr>
+                <th style="min-width:200px">Time</th>
+                <th style="min-width:100px">Type</th>
+                <th>Message</th>
+                <th style="min-width:110px">Origin</th>
+                <th style="min-width:90px">Severity</th>
+              </tr>
+            </thead>
+            <!-- Table body will be filled dynamically by JS -->
+            <tbody></tbody>
+          </table>
+        </div>
+      </div> <!-- End card -->
+
+      <!-- Footer with event count + background audio -->
+      <div class="footer">
+        <div class="note" id="count">Showing 0 events</div>
+        <audio controls muted loop>
+          <source src="bbc.mp3" />
+        </audio>
+      </div>
+    </main> <!-- End main -->
+  </div> <!-- End layout -->
+
+  <!-- 📜 JavaScript for dashboard behavior -->
+  <script type="module" src="js/script.js"></script>
+
+  <!-- 🔥 Firebase authentication protection script -->
+  <script type="module">
+    import { auth, signOut, onAuthStateChanged } from './js/firebase.js';
+
+    // Listen for user login state changes
+    onAuthStateChanged(auth, (user) => {
+      if (!user) {
+        // If no user logged in, send back to login page
+        window.location.href = 'auth.html';
+      } else {
+        // If user logged in, show their email
+        document.getElementById('welcome').innerText = 'Welcome, ' + user.email;
+      }
+    });
+
+    // Logout button logic
+    const logoutBtn = document.getElementById('logoutBtn');
+    if (logoutBtn) {
+      logoutBtn.addEventListener('click', () => {
+        signOut(auth)
+          .then(() => window.location.href = 'auth.html') // Redirect after logout
+          .catch(err => console.error('Logout error', err)); // Debug if error
+      });
+    }
+  </script>
+</body>
+</html>
